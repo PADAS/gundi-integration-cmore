@@ -216,3 +216,9 @@ def test_no_action_schema_carries_a_docstring_description_anywhere():
         descriptions = _model_descriptions(model.schema())
         expected = {"<root>": CreateErEventTypesConfig.portal_description} if model is CreateErEventTypesConfig else {}
         assert descriptions == expected, action_id
+
+
+def test_type_description_defaults_to_the_portal_text():
+    from app import settings
+
+    assert settings.INTEGRATION_TYPE_DESCRIPTION == "Share reports, photos and tracked positions with partners on CMORE."
