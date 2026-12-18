@@ -259,6 +259,10 @@ _SCALAR_UI: Dict[str, dict] = {
     "datetime": {"type": "DATE_TIME"},
 }
 
+# EarthRanger's meta-schema allows "placeholder" on these ui types only; on a
+# checkbox or a date it refuses the whole event type (HTTP 400).
+_PLACEHOLDER_UI_TYPES = {"TEXT", "NUMERIC", "CHOICE_LIST"}
+
 
 def _property_pair(field: FieldSpec, key: str) -> tuple:
     if field.type in _SCALAR_JSON:
@@ -277,7 +281,7 @@ def _property_pair(field: FieldSpec, key: str) -> tuple:
             }
         else:
             json_prop = {"type": "string", "title": field.label, "deprecated": False, "anyOf": [{"$ref": ref}]}
-    if field.hint:
+    if field.hint and ui_field["type"] in _PLACEHOLDER_UI_TYPES:
         ui_field["placeholder"] = field.hint
     return json_prop, ui_field
 

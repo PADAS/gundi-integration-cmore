@@ -864,3 +864,231 @@ async def test_overlap_warning_survives_a_failure_after_the_type_is_created(inte
     assert len(warnings) == 1
     assert warnings[0].kwargs["data"]["mapped_by_hand"] == ["poacher_evidence"]
     assert warnings[0].kwargs["data"]["event_type"] == "cmore_7932_20_evidence_of_poacher"
+
+
+def _rejection(body: str = '{"schema": ["Invalid JSON Schema: bad field at ui.fields.f1"]}'):
+    import httpx
+
+    request = httpx.Request("POST", "https://site.pamdas.org/api/v2.0/activity/eventtypes/")
+    return httpx.HTTPStatusError("bad request", request=request, response=httpx.Response(400, request=request, text=body))
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_type_does_not_stop_the_types_after_it(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
+    """EarthRanger refusing one type (HTTP 400) is a verdict on that type.
+    The rest are still created, and the run then fails naming the one that
+    was refused and what EarthRanger said about it."""
+    from gundi_core.schemas.v2 import LogLevel
+    from app.actions.errors import ErEventTypesRejectedError
+
+    mock_er_admin.post_event_type.side_effect = [{}, _rejection(), {}]
+    with pytest.raises(ErEventTypesRejectedError) as raised:
+        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43", "29"]))
+
+    assert mock_er_admin.post_event_type.await_count == 3
+    assert "Poached Animal" in str(raised.value)
+    assert "Invalid JSON Schema: bad field at ui.fields.f1" in str(raised.value)
+    # Named as written, not among the rejected.
+    assert "rejected 1 of 3 event types. Poached Animal:" in str(raised.value)
+    assert "Written: Evidence of Poacher (created), Poacher Sighting (created)." in str(raised.value)
+
+    rejected = [c for c in activity_log.await_args_list if c.kwargs["level"] == LogLevel.ERROR]
+    assert len(rejected) == 1
+    assert rejected[0].kwargs["title"] == "EarthRanger rejected Poached Animal"
+    assert rejected[0].kwargs["data"]["event_type"] == "cmore_7932_43_poached_animal"
+    assert "Invalid JSON Schema: bad field at ui.fields.f1" in rejected[0].kwargs["data"]["error"]
+
+    summary = next(c for c in activity_log.await_args_list if "event types from CMORE tags" in c.kwargs["title"])
+    assert summary.kwargs["level"] == LogLevel.WARNING
+    assert summary.kwargs["data"]["event_types"] == 3
+    assert summary.kwargs["data"]["rejected"] == ["cmore_7932_43_poached_animal"]
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_type_keeps_no_field_record(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state):
+    """Nothing was created, so nothing is on record: the next run must build
+    the type from scratch, not treat its fields as ones the reserve deleted."""
+    from app.actions.errors import ErEventTypesRejectedError
+
+    mock_er_admin.post_event_type.side_effect = _rejection()
+    with pytest.raises(ErEventTypesRejectedError):
+        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    mock_state.set_state.assert_not_awaited()
+    mock_er_admin.post_choice.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failure_that_stops_the_run_logs_what_earthranger_said(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
+    import httpx
+    from gundi_core.schemas.v2 import LogLevel
+
+    request = httpx.Request("POST", "https://site.pamdas.org/api/v2.0/activity/eventtypes/")
+    mock_er_admin.post_event_type.side_effect = httpx.HTTPStatusError(
+        "boom", request=request, response=httpx.Response(500, request=request, text="database is on fire")
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43"]))
+    mock_er_admin.post_event_type.assert_awaited_once()
+    partial = next(c for c in activity_log.await_args_list if c.kwargs["level"] == LogLevel.ERROR)
+    assert "database is on fire" in partial.kwargs["data"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_with_rejected_types_is_not_worth_redelivering(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
+    """EarthRanger will refuse the same payload again. Over PubSub a failure
+    judged retryable is redelivered, so without a permanent status on the
+    error the whole action would re-run until the message expires."""
+    from app.actions.errors import ErEventTypesRejectedError
+    from app.services.retry_policies import is_retryable_failure
+
+    mock_er_admin.post_event_type.side_effect = [{}, _rejection()]
+    with pytest.raises(ErEventTypesRejectedError) as raised:
+        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43"]))
+    assert raised.value.status_code == 400
+    assert is_retryable_failure(raised.value) is False
+
+
+# ----- what counts as a rejection, and what a run with one reports -----
+
+
+def _http_error(status: int, url: str, body: str = "", method: str = "POST"):
+    import httpx
+
+    request = httpx.Request(method, url)
+    return httpx.HTTPStatusError("failed", request=request, response=httpx.Response(status, request=request, text=body))
+
+
+CHOICES_URL = "https://site.pamdas.org/api/v1.0/choices/"
+EVENT_TYPES_URL = "https://site.pamdas.org/api/v2.0/activity/eventtypes/"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_choice_does_not_make_the_type_it_belongs_to_rejected(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
+    """The type is on the site by the time its choices are written. One
+    refused option is reported as that, the type keeps its real outcome,
+    and the rest of its options and lists are still written."""
+    from gundi_core.schemas.v2 import LogLevel
+    from app.actions.errors import ErEventTypesRejectedError
+
+    mock_er_admin.post_choice.side_effect = [_http_error(400, CHOICES_URL, '{"value": ["not a valid slug"]}')] + [{}] * 200
+    with pytest.raises(ErEventTypesRejectedError) as raised:
+        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["43", "20"]))
+
+    assert mock_er_admin.post_event_type.await_count == 2
+    assert mock_er_admin.post_choice.await_count > 2
+    assert "rejected 1 of" not in str(raised.value)
+    assert "Poached Animal" in str(raised.value) and "not a valid slug" in str(raised.value)
+
+    summary = next(c for c in activity_log.await_args_list if "event types from CMORE tags" in c.kwargs["title"])
+    poached = next(et for et in summary.kwargs["data"]["event_types_completed"] if et["display"] == "Poached Animal")
+    assert poached["action"] == "created" and poached["added_fields"]
+    assert len(poached["choices_rejected"]) == 1
+    assert summary.kwargs["data"]["rejected"] == []
+    refused = [c for c in activity_log.await_args_list if c.kwargs["level"] == LogLevel.ERROR]
+    assert [c.kwargs["title"] for c in refused] == ["EarthRanger refused choice options for Poached Animal"]
+
+
+@pytest.mark.parametrize("status", [404, 405, 409])
+@pytest.mark.asyncio
+async def test_a_4xx_that_is_not_about_the_payload_stops_the_run(status, integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
+    """A missing endpoint or a conflict would meet the next type as well:
+    carrying on only repeats it once per tag."""
+    import httpx
+
+    mock_er_admin.post_event_type.side_effect = _http_error(status, EVENT_TYPES_URL, "<html>nope</html>")
+    with pytest.raises(httpx.HTTPStatusError):
+        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43", "29"]))
+    mock_er_admin.post_event_type.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_422_is_a_rejected_payload_too(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
+    from app.actions.errors import ErEventTypesRejectedError
+
+    mock_er_admin.post_event_type.side_effect = [_http_error(422, EVENT_TYPES_URL, "unprocessable"), {}]
+    with pytest.raises(ErEventTypesRejectedError) as raised:
+        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43"]))
+    assert mock_er_admin.post_event_type.await_count == 2
+    assert raised.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_a_preview_that_meets_a_refusal_reports_it_and_claims_no_writes(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
+    """A preview only reads. A refused choice lookup is part of what it
+    found, not a reason to throw the rest of the report away."""
+    from gundi_core.schemas.v2 import LogLevel
+
+    async def get_choices(field):
+        if field == "f261_evidence_type":
+            raise _http_error(400, CHOICES_URL, '{"model": ["unknown model"]}', method="GET")
+        return []
+
+    mock_er_admin.get_choices.side_effect = get_choices
+    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43"], dry_run=True))
+
+    assert [et["action"] for et in result["event_types"]] == ["created", "created"]
+    assert list(result["event_types"][0]["choices_rejected"]) == ["f261_evidence_type"]
+    assert result["event_types"][1]["choices_rejected"] == {}
+    assert _write_calls(mock_er_admin) == 0
+    summary = next(c for c in activity_log.await_args_list if "event types from CMORE tags" in c.kwargs["title"])
+    assert summary.kwargs["level"] == LogLevel.WARNING and summary.kwargs["title"].startswith("Previewed")
+    assert all("written" not in json.dumps(c.kwargs) for c in activity_log.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_a_run_with_a_rejection_still_records_what_it_wrote(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
+    """The run ends in an error, so its result never reaches the caller: the
+    activity log has to say which types now exist, and the error which were
+    written."""
+    from app.actions.errors import ErEventTypesRejectedError
+
+    mock_er_admin.post_event_type.side_effect = [{}, _rejection(), {}]
+    with pytest.raises(ErEventTypesRejectedError) as raised:
+        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43", "29"]))
+
+    summary = next(c for c in activity_log.await_args_list if "event types from CMORE tags" in c.kwargs["title"])
+    completed = summary.kwargs["data"]["event_types_completed"]
+    assert [(et["value"], et["action"]) for et in completed] == [
+        ("cmore_7932_20_evidence_of_poacher", "created"),
+        ("cmore_7932_29_poacher_sighting", "created"),
+    ]
+    assert {"added_fields", "stale_options", "removed_by_site", "mapped_by_hand"} <= set(completed[0])
+    assert "Written: Evidence of Poacher (created), Poacher Sighting (created)" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_secrets_in_an_earthranger_error_body_are_masked(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, caplog):
+    from app.actions.errors import ErEventTypesRejectedError
+
+    body = '{"password": "hunter2", "schema": ["Invalid JSON Schema: bad field at ui.fields.f1"]}'
+    mock_er_admin.post_event_type.side_effect = _http_error(400, EVENT_TYPES_URL + "?token=abc123secret", body)
+    with caplog.at_level("ERROR"), pytest.raises(ErEventTypesRejectedError) as raised:
+        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+
+    everything = str(raised.value) + caplog.text + json.dumps([c.kwargs for c in activity_log.await_args_list], default=str)
+    assert "hunter2" not in everything and "abc123secret" not in everything
+    assert "Invalid JSON Schema: bad field at ui.fields.f1" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_a_choice_list_refused_option_after_option_is_given_up_on(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
+    """A refusal that applies to the whole list would otherwise be sent once
+    per option: thousands of doomed requests on a long list, enough to run
+    into the execution limit, which is retried, instead of ending in the
+    rejection error, which is not. One bad option among good ones is still
+    stepped over (see the refused-choice test above)."""
+    from collections import Counter
+    from app.actions.errors import ErEventTypesRejectedError
+
+    mock_er_admin.post_choice.side_effect = lambda payload: (_ for _ in ()).throw(
+        _http_error(400, CHOICES_URL, '{"field": ["not allowed"]}')
+    )
+    with pytest.raises(ErEventTypesRejectedError):
+        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["43"]))
+
+    attempts = Counter(c.args[0]["field"] for c in mock_er_admin.post_choice.await_args_list)
+    summary = next(c for c in activity_log.await_args_list if "event types from CMORE tags" in c.kwargs["title"])
+    refused = summary.kwargs["data"]["event_types_completed"][0]["choices_rejected"]
+    assert len(attempts) == 5 and max(attempts.values()) == 3
+    longest = max(attempts, key=lambda f: refused[f]["not_attempted"])
+    assert refused[longest]["refusals"] == 3 and refused[longest]["not_attempted"] > 0
