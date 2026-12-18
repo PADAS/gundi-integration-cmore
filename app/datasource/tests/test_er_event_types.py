@@ -513,3 +513,18 @@ def test_plan_choice_additions_only_adds_and_reports_stale():
     assert plan_choice_additions([], desired).dict() == {"creates": desired, "stale": []}
 
 
+
+
+@pytest.mark.parametrize("field_type, ui_type", [("boolean", "BOOLEAN"), ("datetime", "DATE_TIME")])
+def test_hint_is_not_sent_as_placeholder_where_earthranger_refuses_one(field_type, ui_type):
+    # EarthRanger's meta-schema allows "placeholder" on text, numeric and
+    # choice fields only; on a checkbox or date it rejects the whole event
+    # type with a 400.
+    from app.datasource.er_event_types import FieldSpec, _property_pair
+
+    field = FieldSpec(
+        cmore_field_id=10267, key="f10267_crime_scene_completed", label="Crime Scene Completed",
+        type=field_type, hint="Crime Scene Completed",
+    )
+    _, ui_field = _property_pair(field, field.key)
+    assert ui_field == {"type": ui_type, "parent": "section-1"}
