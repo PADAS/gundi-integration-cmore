@@ -864,3 +864,68 @@ async def test_overlap_warning_survives_a_failure_after_the_type_is_created(inte
     assert len(warnings) == 1
     assert warnings[0].kwargs["data"]["mapped_by_hand"] == ["poacher_evidence"]
     assert warnings[0].kwargs["data"]["event_type"] == "cmore_7932_20_evidence_of_poacher"
+
+
+def _rejection(body: str = '{"schema": ["Invalid JSON Schema: bad field at ui.fields.f1"]}'):
+    import httpx
+
+    request = httpx.Request("POST", "https://site.pamdas.org/api/v2.0/activity/eventtypes/")
+    return httpx.HTTPStatusError("bad request", request=request, response=httpx.Response(400, request=request, text=body))
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_type_does_not_stop_the_types_after_it(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
+    """EarthRanger refusing one type (HTTP 400) is a verdict on that type.
+    The rest are still created, and the run then fails naming the one that
+    was refused and what EarthRanger said about it."""
+    from gundi_core.schemas.v2 import LogLevel
+    from app.actions.errors import ErEventTypesRejectedError
+
+    mock_er_admin.post_event_type.side_effect = [{}, _rejection(), {}]
+    with pytest.raises(ErEventTypesRejectedError) as raised:
+        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43", "29"]))
+
+    assert mock_er_admin.post_event_type.await_count == 3
+    assert "Poached Animal" in str(raised.value)
+    assert "Invalid JSON Schema: bad field at ui.fields.f1" in str(raised.value)
+    assert "Evidence of Poacher" not in str(raised.value)
+
+    rejected = [c for c in activity_log.await_args_list if c.kwargs["level"] == LogLevel.ERROR]
+    assert len(rejected) == 1
+    assert rejected[0].kwargs["title"] == "EarthRanger rejected Poached Animal"
+    assert rejected[0].kwargs["data"]["event_type"] == "cmore_7932_43_poached_animal"
+    assert "Invalid JSON Schema: bad field at ui.fields.f1" in rejected[0].kwargs["data"]["error"]
+
+    summary = next(c for c in activity_log.await_args_list if "event types from CMORE tags" in c.kwargs["title"])
+    assert summary.kwargs["level"] == LogLevel.WARNING
+    assert summary.kwargs["data"]["event_types"] == 3
+    assert summary.kwargs["data"]["rejected"] == ["cmore_7932_43_poached_animal"]
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_type_keeps_no_field_record(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state):
+    """Nothing was created, so nothing is on record: the next run must build
+    the type from scratch, not treat its fields as ones the reserve deleted."""
+    from app.actions.errors import ErEventTypesRejectedError
+
+    mock_er_admin.post_event_type.side_effect = _rejection()
+    with pytest.raises(ErEventTypesRejectedError):
+        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    mock_state.set_state.assert_not_awaited()
+    mock_er_admin.post_choice.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failure_that_stops_the_run_logs_what_earthranger_said(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
+    import httpx
+    from gundi_core.schemas.v2 import LogLevel
+
+    request = httpx.Request("POST", "https://site.pamdas.org/api/v2.0/activity/eventtypes/")
+    mock_er_admin.post_event_type.side_effect = httpx.HTTPStatusError(
+        "boom", request=request, response=httpx.Response(500, request=request, text="database is on fire")
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43"]))
+    mock_er_admin.post_event_type.assert_awaited_once()
+    partial = next(c for c in activity_log.await_args_list if c.kwargs["level"] == LogLevel.ERROR)
+    assert "database is on fire" in partial.kwargs["data"]["error"]

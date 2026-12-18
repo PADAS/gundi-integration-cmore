@@ -10,3 +10,11 @@ class IntegrationDependencyNotReadyError(IntegrationError):
     unclassified failure with a full traceback."""
     error_type = "dependency_not_ready"
     default_title = "Waiting for a related object to be delivered"
+
+
+class ErEventTypesRejectedError(IntegrationError):
+    """EarthRanger refused one or more of the event types a run tried to
+    write. The rest of the run finished; the message names each refused type
+    with what EarthRanger said, so the operator can see what to fix."""
+    error_type = "bad_response"
+    default_title = "EarthRanger rejected an event type"

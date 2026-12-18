@@ -50,6 +50,7 @@ from app.datasource.schemas import (
 from app.datasource.tag_index import TagIndex, TagIndexData, tag_index, _build_index
 from app.services.activity_logger import activity_logger, ephemeral_run, log_action_activity
 from app.services.errors import IntegrationConfigurationError
+from app.actions.errors import ErEventTypesRejectedError
 from app.services.cloud_storage import download_attachment
 from .errors import IntegrationDependencyNotReadyError
 from .state import CmoreStateManager
@@ -1371,6 +1372,28 @@ async def _apply_choices(
 # missing: stays deleted) from a field new in CMORE (unknown: added).
 CREATE_ER_EVENT_TYPES_ACTION_ID = "create_er_event_types"
 
+# How much of an EarthRanger error response goes into the logs: enough for a
+# validation message, not a whole HTML error page.
+_ER_ERROR_BODY_LIMIT = 2000
+
+
+def _er_error_text(exc: Exception) -> str:
+    """The exception with EarthRanger's response body, which is where it says
+    why (httpx's own message carries only the status line and URL)."""
+    text = f"{type(exc).__name__}: {exc}"
+    body = (getattr(getattr(exc, "response", None), "text", "") or "").strip()
+    if body:
+        text += f" | EarthRanger said: {body[:_ER_ERROR_BODY_LIMIT]}"
+    return text
+
+
+def _is_er_rejection(exc: Exception) -> bool:
+    """EarthRanger's verdict on one request (a payload it will not accept),
+    as opposed to a problem with the site or our access to it, which the
+    next type would hit as well."""
+    status_code = getattr(getattr(exc, "response", None), "status_code", None)
+    return status_code is not None and 400 <= status_code < 500 and status_code not in (401, 403, 408, 429)
+
 def _field_record_key(site_root: str, type_value: str) -> str:
     """The record is about one type on one site: reconnecting the
     destination to another site must not read this site's record."""
@@ -1516,8 +1539,30 @@ async def action_create_er_event_types(
                         records.setdefault(key, [])
                 stale_options = await _apply_choices(er, records, dry_run, counts)
             except Exception as exc:
+                error_text = _er_error_text(exc)
+                if _is_er_rejection(exc):
+                    # EarthRanger refused this type, not the run: the types
+                    # after it are still written, and the run fails at the
+                    # end naming every type that was refused.
+                    logger.error("EarthRanger rejected event type %s: %s", type_value, error_text)
+                    await log_action_activity(
+                        integration_id=str(integration.id),
+                        action_id=CREATE_ER_EVENT_TYPES_ACTION_ID,
+                        title=f"EarthRanger rejected {spec.display}",
+                        level=LogLevel.ERROR,
+                        data={"earthranger_site": provider.site_root, "event_type": type_value, "error": error_text},
+                    )
+                    reported.append({
+                        "value": type_value, "display": spec.display, "action": "rejected", "error": error_text,
+                        "fields": len(spec.fields), "added_fields": [], "removed_by_site": [], "stale_options": {},
+                        "skipped": [f.dict() for f in spec.skipped],
+                        "shallow_fields": [f.dict() for f in spec.shallow_fields],
+                        "mapped_by_hand": hand_mapped.get(spec.cmore_tag_id, []),
+                    })
+                    continue
                 # Every step is idempotent, so a re-run finishes the rest; the
                 # operator still needs to see how far this run got.
+                logger.error("Creating EarthRanger event types stopped at %s: %s", type_value, error_text)
                 await log_action_activity(
                     integration_id=str(integration.id),
                     action_id=CREATE_ER_EVENT_TYPES_ACTION_ID,
@@ -1529,7 +1574,7 @@ async def action_create_er_event_types(
                         "event_types_completed": reported,
                         "failed_event_type": type_value,
                         "choices": counts,
-                        "error": f"{type(exc).__name__}: {exc}",
+                        "error": error_text,
                     },
                 )
                 status_code = getattr(getattr(exc, "response", None), "status_code", None)
@@ -1559,15 +1604,17 @@ async def action_create_er_event_types(
         "choices": counts,
         "dry_run": dry_run,
     }
+    rejected = [et for et in reported if et["action"] == "rejected"]
     await log_action_activity(
         integration_id=str(integration.id),
         action_id=CREATE_ER_EVENT_TYPES_ACTION_ID,
         title=("Previewed" if dry_run else "Created") + " EarthRanger event types from CMORE tags",
-        level=LogLevel.INFO,
+        level=LogLevel.WARNING if rejected else LogLevel.INFO,
         data={
             "earthranger_site": provider.site_root,
             "category": category["value"],
             "event_types": len(reported),
+            "rejected": [et["value"] for et in rejected],
             "choices": counts,
             "dry_run": dry_run,
         },
@@ -1581,6 +1628,11 @@ async def action_create_er_event_types(
                 level=LogLevel.WARNING,
                 data={"event_type": et["value"], "skipped": et["skipped"], "shallow_fields": et["shallow_fields"]},
             )
+    if rejected:
+        raise ErEventTypesRejectedError(
+            f"EarthRanger rejected {len(rejected)} of {len(reported)} event types; the others were written. "
+            + " ".join(f"{et['display']}: {et['error']}" for et in rejected)
+        )
     return result
 
 
