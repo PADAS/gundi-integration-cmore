@@ -49,6 +49,8 @@ from app.datasource.schemas import (
 )
 from app.datasource.tag_index import TagIndex, TagIndexData, tag_index, _build_index
 from app.services.activity_logger import activity_logger, ephemeral_run, log_action_activity
+from app import settings
+from app.services.action_scheduler import trigger_action
 from app.services.errors import IntegrationConfigurationError
 from app.actions.errors import ErEventTypesRejectedError
 from app.services.cloud_storage import download_attachment
@@ -1347,6 +1349,11 @@ async def _ensure_category(
     return {"value": value, "display": display, "action": "created"}
 
 
+# EarthRanger choice lists read at the same time: enough to take a preview's
+# lookups from tens of seconds to a few, few enough not to lean on the site.
+_CHOICE_READS_AT_ONCE = 8
+
+
 async def _apply_choices(
     er: ErAdminClient, records_by_field: Dict[str, List[dict]], dry_run: bool, counts: dict
 ) -> Dict[str, List[str]]:
@@ -1354,9 +1361,16 @@ async def _apply_choices(
     site's own. Returns, per field key, the site's active options that CMORE
     no longer offers."""
     stale_by_field: Dict[str, List[str]] = {}
+    # The lookups are reads and overlap; the writes below keep their order.
+    reading = asyncio.Semaphore(_CHOICE_READS_AT_ONCE)
+
+    async def read(field_key_name: str) -> List[dict]:
+        async with reading:
+            return await er.get_choices(field_key_name)
+
+    existing_by_field = dict(zip(records_by_field, await asyncio.gather(*(read(k) for k in records_by_field))))
     for field_key_name, desired in records_by_field.items():
-        existing = await er.get_choices(field_key_name)
-        plan = plan_choice_additions(existing, desired)
+        plan = plan_choice_additions(existing_by_field[field_key_name], desired)
         if plan.stale:
             stale_by_field[field_key_name] = plan.stale
         for payload in plan.creates:
@@ -1400,6 +1414,13 @@ def _field_record_key(site_root: str, type_value: str) -> str:
     return f"{site_root}|{type_value}"
 
 
+# Held from the moment a real run is queued until it ends, so a second click
+# cannot start a run alongside it: two runs that both read a choice list
+# before either writes would each create the same options. The expiry covers
+# a run that died without letting go.
+_RUN_LOCK_SOURCE_ID = "run-in-progress"
+
+
 @action_title("Create EarthRanger event types")
 @activity_logger()
 async def action_create_er_event_types(
@@ -1409,11 +1430,70 @@ async def action_create_er_event_types(
     selected CMORE tag, on the EarthRanger provider connected to this
     destination. Generated types are delivered by naming convention, so
     they need no event_type_to_tag entry. Every step is idempotent; a run
-    that fails part-way can simply be re-run."""
+    that fails part-way can simply be re-run.
+
+    A preview runs in the caller's request. A real run does not: the portal's
+    request is cut off after 60 s and a first run can take minutes, and the
+    service only has CPU while a request is open, so the work cannot simply
+    carry on after answering. The run is handed to the runner's commands
+    topic instead, which delivers it back as a request of its own
+    (``queued``), and the caller is told to watch the activity log."""
     if ephemeral_run.get():
         raise IntegrationConfigurationError(
             "This action writes to EarthRanger and only runs on a saved integration"
         )
+    if action_config.dry_run:
+        return await _create_er_event_types(integration, action_config)
+    if action_config.queued:
+        try:
+            return await _create_er_event_types(integration, action_config)
+        finally:
+            await state_manager.delete_state(
+                integration_id=str(integration.id), action_id=CREATE_ER_EVENT_TYPES_ACTION_ID,
+                source_id=_RUN_LOCK_SOURCE_ID,
+            )
+    return await _queue_er_event_types_run(integration, action_config)
+
+
+async def _queue_er_event_types_run(integration: Integration, action_config: CreateErEventTypesConfig) -> dict:
+    lock = dict(
+        integration_id=str(integration.id), action_id=CREATE_ER_EVENT_TYPES_ACTION_ID,
+        source_id=_RUN_LOCK_SOURCE_ID,
+    )
+    if not await state_manager.set_if_absent(**lock, ttl_seconds=settings.MAX_ACTION_EXECUTION_TIME):
+        return {
+            "status": "already_running",
+            "message": (
+                "A run for this integration is already in progress. Its result will appear in the "
+                "activity log; start another once it has finished."
+            ),
+        }
+    try:
+        await trigger_action(
+            integration_id=str(integration.id),
+            action_id=CREATE_ER_EVENT_TYPES_ACTION_ID,
+            config=action_config.copy(update={"queued": True}),
+        )
+    except Exception:
+        await state_manager.delete_state(**lock)
+        raise
+    await log_action_activity(
+        integration_id=str(integration.id),
+        action_id=CREATE_ER_EVENT_TYPES_ACTION_ID,
+        title=f"Started creating EarthRanger event types for {len(action_config.tags)} CMORE tags",
+        level=LogLevel.INFO,
+        data={"tags": action_config.tags},
+    )
+    return {
+        "status": "started",
+        "message": (
+            "Creating the event types has started and can take a few minutes. "
+            "The result will appear in this integration's activity log."
+        ),
+    }
+
+
+async def _create_er_event_types(integration: Integration, action_config: CreateErEventTypesConfig) -> dict:
     auth = _get_auth_config(integration)
     group = int(auth.owner_group_id)
     dry_run = action_config.dry_run

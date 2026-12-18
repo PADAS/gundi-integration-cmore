@@ -507,7 +507,8 @@ class CreateErEventTypesConfig(GenericActionConfiguration, ExecutableActionMixin
         "CMORE tag you select, on the EarthRanger site connected to this "
         "destination. Events reported with these types are sent to CMORE with "
         "no mapping to configure. Run it with Preview only first to check "
-        "permissions."
+        "permissions. A real run carries on after this form answers: its "
+        "result appears in the activity log."
     )
 
 
@@ -538,6 +539,11 @@ class CreateErEventTypesConfig(GenericActionConfiguration, ExecutableActionMixin
             "would be created or updated, without writing anything."
         ),
     )
+    # Not a form field. The portal's request is cut off after 60 s and a real
+    # run can take minutes, so the handler hands a real run to the runner's
+    # commands topic with this set; the run that arrives with it set does the
+    # work. See action_create_er_event_types.
+    queued: bool = False
 
     @classmethod
     def ui_schema(cls, *args, **kwargs):
@@ -553,5 +559,6 @@ class CreateErEventTypesConfig(GenericActionConfiguration, ExecutableActionMixin
                 },
             },
             "share_group_label": {"ui:placeholder": "e.g. Lapalala CMORE"},
+            "queued": {"ui:widget": "hidden"},
         })
         return base
