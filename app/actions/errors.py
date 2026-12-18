@@ -15,6 +15,8 @@ class IntegrationDependencyNotReadyError(IntegrationError):
 class ErEventTypesRejectedError(IntegrationError):
     """EarthRanger refused one or more of the event types a run tried to
     write. The rest of the run finished; the message names each refused type
-    with what EarthRanger said, so the operator can see what to fix."""
+    with what EarthRanger said, so the operator can see what to fix. Raise it
+    with the 4xx EarthRanger answered: a bad_response without a status is
+    judged retryable, and a retry sends the same refused payload again."""
     error_type = "bad_response"
     default_title = "EarthRanger rejected an event type"
