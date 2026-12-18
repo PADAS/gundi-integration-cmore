@@ -50,6 +50,7 @@ from app.datasource.schemas import (
 from app.datasource.tag_index import TagIndex, TagIndexData, tag_index, _build_index
 from app.services.activity_logger import activity_logger, ephemeral_run, log_action_activity
 from app.services.errors import IntegrationConfigurationError
+from app.services.redaction import redact_body, redact_text
 from app.actions.errors import ErEventTypesRejectedError
 from app.services.cloud_storage import download_attachment
 from .errors import IntegrationDependencyNotReadyError
@@ -1349,21 +1350,44 @@ async def _ensure_category(
 
 async def _apply_choices(
     er: ErAdminClient, records_by_field: Dict[str, List[dict]], dry_run: bool, counts: dict
-) -> Dict[str, List[str]]:
+) -> Tuple[Dict[str, List[str]], Dict[str, dict]]:
     """Create the options a field is missing; never change or deactivate the
     site's own. Returns, per field key, the site's active options that CMORE
-    no longer offers."""
+    no longer offers, and what EarthRanger refused: a refused lookup or
+    option is recorded against its field and the rest are still done, since
+    the event type they belong to is already written."""
     stale_by_field: Dict[str, List[str]] = {}
+    refused_by_field: Dict[str, dict] = {}
+
+    def refused(field_key_name: str, exc: Exception) -> None:
+        entry = refused_by_field.setdefault(
+            field_key_name,
+            {"error": _er_error_text(exc), "status_code": exc.response.status_code, "refusals": 0},
+        )
+        entry["refusals"] += 1
+
     for field_key_name, desired in records_by_field.items():
-        existing = await er.get_choices(field_key_name)
+        try:
+            existing = await er.get_choices(field_key_name)
+        except Exception as exc:
+            if not _is_er_rejection(exc):
+                raise
+            refused(field_key_name, exc)
+            continue
         plan = plan_choice_additions(existing, desired)
         if plan.stale:
             stale_by_field[field_key_name] = plan.stale
         for payload in plan.creates:
-            counts["created"] += 1
             if not dry_run:
-                await er.post_choice(payload)
-    return stale_by_field
+                try:
+                    await er.post_choice(payload)
+                except Exception as exc:
+                    if not _is_er_rejection(exc):
+                        raise
+                    refused(field_key_name, exc)
+                    continue
+            counts["created"] += 1
+    return stale_by_field, refused_by_field
 
 
 # The action's id, used for its activity-log entries and as the action_id of
@@ -1375,24 +1399,31 @@ CREATE_ER_EVENT_TYPES_ACTION_ID = "create_er_event_types"
 # How much of an EarthRanger error response goes into the logs: enough for a
 # validation message, not a whole HTML error page.
 _ER_ERROR_BODY_LIMIT = 2000
+# Bad request, payload too large, unprocessable.
+_ER_PAYLOAD_REJECTION_STATUSES = frozenset({400, 413, 422})
 
 
 def _er_error_text(exc: Exception) -> str:
     """The exception with EarthRanger's response body, which is where it says
     why (httpx's own message carries only the status line and URL)."""
-    text = f"{type(exc).__name__}: {exc}"
+    # Masked as the runner masks its own failure events: this text goes to
+    # the activity log, which the portal shows, and httpx names the full
+    # request URL in its message.
+    text = redact_text(f"{type(exc).__name__}: {exc}")
     body = (getattr(getattr(exc, "response", None), "text", "") or "").strip()
     if body:
-        text += f" | EarthRanger said: {body[:_ER_ERROR_BODY_LIMIT]}"
+        text += f" | EarthRanger said: {redact_body(body)[:_ER_ERROR_BODY_LIMIT]}"
     return text
 
 
 def _is_er_rejection(exc: Exception) -> bool:
-    """EarthRanger's verdict on one request (a payload it will not accept),
-    as opposed to a problem with the site or our access to it, which the
-    next type would hit as well."""
+    """EarthRanger's verdict on one payload, as opposed to a problem with the
+    site or our access to it, which the next request would meet as well.
+    Only the statuses that say "this body": a 404 or 405 is a missing
+    endpoint, a 409 a conflict the runner treats as "try again later", and
+    401/403 are about who is asking."""
     status_code = getattr(getattr(exc, "response", None), "status_code", None)
-    return status_code is not None and 400 <= status_code < 500 and status_code not in (401, 403, 408, 429)
+    return status_code in _ER_PAYLOAD_REJECTION_STATUSES
 
 def _field_record_key(site_root: str, type_value: str) -> str:
     """The record is about one type on one site: reconnecting the
@@ -1442,6 +1473,9 @@ async def action_create_er_event_types(
             prior = existing.get(spec.cmore_tag_id)
             existing_keys = prior.keys if prior else {}
             type_value = prior.value if prior else spec.value
+            # Until the type itself is written a refusal is about the type;
+            # after that it can only be about something that hangs off it.
+            type_written = False
             try:
                 if prior:
                     # Re-run: the site's type is the reserve's. Keep every edit
@@ -1485,6 +1519,7 @@ async def action_create_er_event_types(
                     reported.append({
                         "value": type_value, "display": spec.display, "action": "skipped_schema_unreadable",
                         "fields": len(spec.fields), "added_fields": [], "removed_by_site": [], "stale_options": {},
+                        "choices_rejected": {},
                         "skipped": [f.dict() for f in spec.skipped],
                         "shallow_fields": [f.dict() for f in spec.shallow_fields],
                         "mapped_by_hand": hand_mapped.get(spec.cmore_tag_id, []),
@@ -1516,6 +1551,7 @@ async def action_create_er_event_types(
                                 level=LogLevel.WARNING,
                                 data={"event_type": type_value, "mapped_by_hand": hand_mapped[spec.cmore_tag_id]},
                             )
+                type_written = True
                 if not dry_run:
                     # Recorded as soon as the fields exist, before the
                     # choices: a choice failure must not leave new fields
@@ -1537,10 +1573,22 @@ async def action_create_er_event_types(
                 for field_id, key in existing_keys.items():
                     if field_id not in spec_ids:
                         records.setdefault(key, [])
-                stale_options = await _apply_choices(er, records, dry_run, counts)
+                stale_options, choices_rejected = await _apply_choices(er, records, dry_run, counts)
+                if choices_rejected:
+                    logger.error("EarthRanger refused choice options for %s: %s", type_value, choices_rejected)
+                    await log_action_activity(
+                        integration_id=str(integration.id),
+                        action_id=CREATE_ER_EVENT_TYPES_ACTION_ID,
+                        title=f"EarthRanger refused choice options for {spec.display}",
+                        level=LogLevel.ERROR,
+                        data={
+                            "earthranger_site": provider.site_root, "event_type": type_value,
+                            "choices_rejected": choices_rejected,
+                        },
+                    )
             except Exception as exc:
                 error_text = _er_error_text(exc)
-                if _is_er_rejection(exc):
+                if _is_er_rejection(exc) and not type_written:
                     # EarthRanger refused this type, not the run: the types
                     # after it are still written, and the run fails at the
                     # end naming every type that was refused.
@@ -1556,6 +1604,7 @@ async def action_create_er_event_types(
                         "value": type_value, "display": spec.display, "action": "rejected", "error": error_text,
                         "status_code": exc.response.status_code,
                         "fields": len(spec.fields), "added_fields": [], "removed_by_site": [], "stale_options": {},
+                        "choices_rejected": {},
                         "skipped": [f.dict() for f in spec.skipped],
                         "shallow_fields": [f.dict() for f in spec.shallow_fields],
                         "mapped_by_hand": hand_mapped.get(spec.cmore_tag_id, []),
@@ -1593,6 +1642,7 @@ async def action_create_er_event_types(
                 "added_fields": [f.label for f in added],
                 "removed_by_site": [f.label for f in removed_by_site],
                 "stale_options": stale_options,
+                "choices_rejected": choices_rejected,
                 "skipped": [f.dict() for f in spec.skipped],
                 "shallow_fields": [f.dict() for f in spec.shallow_fields],
                 "mapped_by_hand": hand_mapped.get(spec.cmore_tag_id, []),
@@ -1606,18 +1656,25 @@ async def action_create_er_event_types(
         "dry_run": dry_run,
     }
     rejected = [et for et in reported if et["action"] == "rejected"]
+    completed = [et for et in reported if et["action"] != "rejected"]
+    choices_refused = [et for et in completed if et.get("choices_rejected")]
+    problems = rejected + choices_refused
     await log_action_activity(
         integration_id=str(integration.id),
         action_id=CREATE_ER_EVENT_TYPES_ACTION_ID,
         title=("Previewed" if dry_run else "Created") + " EarthRanger event types from CMORE tags",
-        level=LogLevel.WARNING if rejected else LogLevel.INFO,
+        level=LogLevel.WARNING if problems else LogLevel.INFO,
         data={
             "earthranger_site": provider.site_root,
             "category": category["value"],
             "event_types": len(reported),
             "rejected": [et["value"] for et in rejected],
+            "choices_rejected": [et["value"] for et in choices_refused],
             "choices": counts,
             "dry_run": dry_run,
+            # A run that ends in an error returns no result, so this entry
+            # is the only record of what each type came to.
+            **({"event_types_completed": completed} if problems else {}),
         },
     )
     for et in reported:
@@ -1629,14 +1686,35 @@ async def action_create_er_event_types(
                 level=LogLevel.WARNING,
                 data={"event_type": et["value"], "skipped": et["skipped"], "shallow_fields": et["shallow_fields"]},
             )
-    if rejected:
+    # A preview only reads: what it could not read is in its report, and
+    # there is nothing half-done to fail over.
+    if problems and not dry_run:
+        said = []
+        if rejected:
+            said.append(
+                f"EarthRanger rejected {len(rejected)} of {len(reported)} event types. "
+                + " ".join(f"{et['display']}: {et['error']}" for et in rejected)
+            )
+        if choices_refused:
+            said.append(
+                "EarthRanger refused choice options for: "
+                + " ".join(
+                    f"{et['display']} ("
+                    + "; ".join(f"{key}: {r['error']}" for key, r in et["choices_rejected"].items())
+                    + ")"
+                    for et in choices_refused
+                )
+            )
+        said.append(
+            "Written: " + (", ".join(f"{et['display']} ({et['action']})" for et in completed) or "none") + "."
+        )
+        first = rejected[0] if rejected else next(iter(choices_refused[0]["choices_rejected"].values()))
         raise ErEventTypesRejectedError(
-            f"EarthRanger rejected {len(rejected)} of {len(reported)} event types; the others were written. "
-            + " ".join(f"{et['display']}: {et['error']}" for et in rejected),
+            " ".join(said),
             # Carries EarthRanger's own (permanent) status, so the runner
             # does not judge the failure worth redelivering: the same payload
             # would be refused again on every attempt.
-            status_code=rejected[0]["status_code"],
+            status_code=first["status_code"],
         )
     return result
 
