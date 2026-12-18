@@ -1554,6 +1554,7 @@ async def action_create_er_event_types(
                     )
                     reported.append({
                         "value": type_value, "display": spec.display, "action": "rejected", "error": error_text,
+                        "status_code": exc.response.status_code,
                         "fields": len(spec.fields), "added_fields": [], "removed_by_site": [], "stale_options": {},
                         "skipped": [f.dict() for f in spec.skipped],
                         "shallow_fields": [f.dict() for f in spec.shallow_fields],
@@ -1631,7 +1632,11 @@ async def action_create_er_event_types(
     if rejected:
         raise ErEventTypesRejectedError(
             f"EarthRanger rejected {len(rejected)} of {len(reported)} event types; the others were written. "
-            + " ".join(f"{et['display']}: {et['error']}" for et in rejected)
+            + " ".join(f"{et['display']}: {et['error']}" for et in rejected),
+            # Carries EarthRanger's own (permanent) status, so the runner
+            # does not judge the failure worth redelivering: the same payload
+            # would be refused again on every attempt.
+            status_code=rejected[0]["status_code"],
         )
     return result
 

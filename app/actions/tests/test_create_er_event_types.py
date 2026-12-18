@@ -929,3 +929,18 @@ async def test_a_failure_that_stops_the_run_logs_what_earthranger_said(integrati
     mock_er_admin.post_event_type.assert_awaited_once()
     partial = next(c for c in activity_log.await_args_list if c.kwargs["level"] == LogLevel.ERROR)
     assert "database is on fire" in partial.kwargs["data"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_with_rejected_types_is_not_worth_redelivering(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
+    """EarthRanger will refuse the same payload again. Over PubSub a failure
+    judged retryable is redelivered, so without a permanent status on the
+    error the whole action would re-run until the message expires."""
+    from app.actions.errors import ErEventTypesRejectedError
+    from app.services.retry_policies import is_retryable_failure
+
+    mock_er_admin.post_event_type.side_effect = [{}, _rejection()]
+    with pytest.raises(ErEventTypesRejectedError) as raised:
+        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43"]))
+    assert raised.value.status_code == 400
+    assert is_retryable_failure(raised.value) is False
