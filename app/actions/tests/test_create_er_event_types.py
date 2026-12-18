@@ -1079,6 +1079,30 @@ async def test_secrets_in_an_earthranger_error_body_are_masked(integration, mock
     assert "Invalid JSON Schema: bad field at ui.fields.f1" in str(raised.value)
 
 
+@pytest.mark.asyncio
+async def test_a_choice_list_refused_option_after_option_is_given_up_on(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
+    """A refusal that applies to the whole list would otherwise be sent once
+    per option: thousands of doomed requests on a long list, enough to run
+    into the execution limit, which is retried, instead of ending in the
+    rejection error, which is not. One bad option among good ones is still
+    stepped over (see the refused-choice test above)."""
+    from collections import Counter
+    from app.actions.errors import ErEventTypesRejectedError
+
+    mock_er_admin.post_choice.side_effect = lambda payload: (_ for _ in ()).throw(
+        _http_error(400, CHOICES_URL, '{"field": ["not allowed"]}')
+    )
+    with pytest.raises(ErEventTypesRejectedError):
+        await action_create_er_event_types(integration, _worker_config(tags=["43"]))
+
+    attempts = Counter(c.args[0]["field"] for c in mock_er_admin.post_choice.await_args_list)
+    summary = next(c for c in activity_log.await_args_list if "event types from CMORE tags" in c.kwargs["title"])
+    refused = summary.kwargs["data"]["event_types_completed"][0]["choices_rejected"]
+    assert len(attempts) == 5 and max(attempts.values()) == 3
+    longest = max(attempts, key=lambda f: refused[f]["not_attempted"])
+    assert refused[longest]["refusals"] == 3 and refused[longest]["not_attempted"] > 0
+
+
 # ----- hand-off: a real run leaves the portal's request -----
 
 
