@@ -6,6 +6,7 @@ import mimetypes
 import os
 import re
 import traceback
+import uuid
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -52,7 +53,8 @@ from app.services.activity_logger import activity_logger, ephemeral_run, log_act
 from app import settings
 from app.services.action_scheduler import trigger_action
 from app.services.errors import IntegrationConfigurationError
-from app.actions.errors import ErEventTypesRejectedError
+from app.actions.errors import ErEventTypesRejectedError, ErEventTypesRunBusyError
+from app.services.retry_policies import is_retryable_failure
 from app.services.cloud_storage import download_attachment
 from .errors import IntegrationDependencyNotReadyError
 from .state import CmoreStateManager
@@ -1414,11 +1416,25 @@ def _field_record_key(site_root: str, type_value: str) -> str:
     return f"{site_root}|{type_value}"
 
 
-# Held from the moment a real run is queued until it ends, so a second click
-# cannot start a run alongside it: two runs that both read a choice list
-# before either writes would each create the same options. The expiry covers
-# a run that died without letting go.
-_RUN_LOCK_SOURCE_ID = "run-in-progress"
+# Two runs must never work on one integration side by side: both would read
+# a choice list before either wrote, and each create the same options. Two
+# leases in the state store keep them apart, each held under its owner's
+# name so nobody can give up one that is not theirs.
+#
+# "run-queued" belongs to a run (its run_id) from the moment the portal's
+# request queues it until the run is over, so a second click queues nothing.
+# A failure PubSub will retry does not end the run: the message comes back.
+#
+# "run-in-progress" belongs to one attempt at the work. Every delivery takes
+# it before touching anything, whatever the first lease says, because
+# deliveries can overlap without a second click: PubSub redelivers, may
+# deliver twice, and the first lease can expire while a message waits.
+_RUN_QUEUED_SOURCE_ID = "run-queued"
+_RUN_IN_PROGRESS_SOURCE_ID = "run-in-progress"
+# Longer than an attempt can last, so only a dead holder's lease expires.
+_ATTEMPT_LEASE_SECONDS = settings.MAX_ACTION_EXECUTION_TIME + 60
+# A run that keeps being redelivered outlives one attempt.
+_QUEUED_LEASE_SECONDS = settings.MAX_ACTION_EXECUTION_TIME * 2
 
 
 @action_title("Create EarthRanger event types")
@@ -1436,31 +1452,30 @@ async def action_create_er_event_types(
     request is cut off after 60 s and a first run can take minutes, and the
     service only has CPU while a request is open, so the work cannot simply
     carry on after answering. The run is handed to the runner's commands
-    topic instead, which delivers it back as a request of its own
-    (``queued``), and the caller is told to watch the activity log."""
+    topic instead, which delivers it back as a request of its own (with a
+    ``run_id``), and the caller is told to watch the activity log."""
     if ephemeral_run.get():
         raise IntegrationConfigurationError(
             "This action writes to EarthRanger and only runs on a saved integration"
         )
     if action_config.dry_run:
         return await _create_er_event_types(integration, action_config)
-    if action_config.queued:
-        try:
-            return await _create_er_event_types(integration, action_config)
-        finally:
-            await state_manager.delete_state(
-                integration_id=str(integration.id), action_id=CREATE_ER_EVENT_TYPES_ACTION_ID,
-                source_id=_RUN_LOCK_SOURCE_ID,
-            )
+    if action_config.run_id:
+        return await _run_queued_er_event_types(integration, action_config)
     return await _queue_er_event_types_run(integration, action_config)
 
 
-async def _queue_er_event_types_run(integration: Integration, action_config: CreateErEventTypesConfig) -> dict:
-    lock = dict(
+def _run_lease(integration: Integration, source_id: str, owner: str) -> dict:
+    return dict(
         integration_id=str(integration.id), action_id=CREATE_ER_EVENT_TYPES_ACTION_ID,
-        source_id=_RUN_LOCK_SOURCE_ID,
+        source_id=source_id, owner=owner,
     )
-    if not await state_manager.set_if_absent(**lock, ttl_seconds=settings.MAX_ACTION_EXECUTION_TIME):
+
+
+async def _queue_er_event_types_run(integration: Integration, action_config: CreateErEventTypesConfig) -> dict:
+    run_id = uuid.uuid4().hex
+    queued = _run_lease(integration, _RUN_QUEUED_SOURCE_ID, run_id)
+    if not await state_manager.acquire_lease(**queued, ttl_seconds=_QUEUED_LEASE_SECONDS):
         return {
             "status": "already_running",
             "message": (
@@ -1472,10 +1487,10 @@ async def _queue_er_event_types_run(integration: Integration, action_config: Cre
         await trigger_action(
             integration_id=str(integration.id),
             action_id=CREATE_ER_EVENT_TYPES_ACTION_ID,
-            config=action_config.copy(update={"queued": True}),
+            config=action_config.copy(update={"run_id": run_id}),
         )
     except Exception:
-        await state_manager.delete_state(**lock)
+        await state_manager.release_lease(**queued)
         raise
     await log_action_activity(
         integration_id=str(integration.id),
@@ -1491,6 +1506,31 @@ async def _queue_er_event_types_run(integration: Integration, action_config: Cre
             "The result will appear in this integration's activity log."
         ),
     }
+
+
+async def _run_queued_er_event_types(integration: Integration, action_config: CreateErEventTypesConfig) -> dict:
+    """One delivery of a queued run: do the work under an attempt lease."""
+    attempt = _run_lease(integration, _RUN_IN_PROGRESS_SOURCE_ID, uuid.uuid4().hex)
+    if not await state_manager.acquire_lease(**attempt, ttl_seconds=_ATTEMPT_LEASE_SECONDS):
+        raise ErEventTypesRunBusyError(
+            "Another run is still creating event types for this integration; this one will start when it is done"
+        )
+    # Over unless the failure is one PubSub retries. A cancellation (the
+    # runner's execution limit) is retried as well, and leaves this False.
+    run_is_over = False
+    try:
+        result = await _create_er_event_types(integration, action_config)
+        run_is_over = True
+        return result
+    except Exception as exc:
+        run_is_over = not is_retryable_failure(exc)
+        raise
+    finally:
+        await state_manager.release_lease(**attempt)
+        if run_is_over:
+            await state_manager.release_lease(
+                **_run_lease(integration, _RUN_QUEUED_SOURCE_ID, action_config.run_id)
+            )
 
 
 async def _create_er_event_types(integration: Integration, action_config: CreateErEventTypesConfig) -> dict:

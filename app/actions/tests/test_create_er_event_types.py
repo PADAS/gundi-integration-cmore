@@ -19,9 +19,9 @@ RAW_TAGS = json.loads(FIXTURE.read_text())
 
 def _worker_config(**kwargs) -> CreateErEventTypesConfig:
     """The config the runner's own queue delivers: the run does the work in
-    this request. What the portal sends (``queued`` unset) only hands a real
+    this request. What the portal sends (no ``run_id``) only hands a real
     run to that queue; see the hand-off tests at the end of this file."""
-    return CreateErEventTypesConfig(**{"queued": True, **kwargs})
+    return CreateErEventTypesConfig(**{"run_id": "run-1", **kwargs})
 
 
 ER_INTEGRATION_ID = "11111111-1111-1111-1111-111111111111"
@@ -108,8 +108,8 @@ def mock_state(mocker):
     state = MagicMock()
     state.get_state = AsyncMock(return_value={})
     state.set_state = AsyncMock()
-    state.set_if_absent = AsyncMock(return_value=True)
-    state.delete_state = AsyncMock()
+    state.acquire_lease = AsyncMock(return_value=True)
+    state.release_lease = AsyncMock(return_value=True)
     mocker.patch("app.actions.handlers.state_manager", state)
     return state
 
@@ -975,8 +975,12 @@ async def test_a_real_run_from_the_portal_is_handed_to_the_queue(integration, mo
     mock_trigger.assert_awaited_once()
     assert mock_trigger.await_args.kwargs["integration_id"] == str(integration.id)
     assert mock_trigger.await_args.kwargs["action_id"] == "create_er_event_types"
-    queued = mock_trigger.await_args.kwargs["config"]
-    assert queued.dict() == {"tags": ["20", "43"], "share_group_label": "Reserve", "dry_run": False, "queued": True}
+    queued = mock_trigger.await_args.kwargs["config"].dict()
+    run_id = queued.pop("run_id")
+    assert run_id and queued == {"tags": ["20", "43"], "share_group_label": "Reserve", "dry_run": False}
+    # The marker that a run is queued belongs to that run.
+    marker = mock_state.acquire_lease.await_args.kwargs
+    assert marker["source_id"] == "run-queued" and marker["owner"] == run_id
     mock_cmore.get_tags.assert_not_awaited()
     mock_er_admin.get_me.assert_not_awaited()
     assert _write_calls(mock_er_admin) == 0
@@ -984,17 +988,16 @@ async def test_a_real_run_from_the_portal_is_handed_to_the_queue(integration, mo
 
 
 @pytest.mark.asyncio
-async def test_a_preview_runs_in_the_portals_request(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_trigger):
+async def test_a_preview_runs_in_the_portals_request(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state, mock_trigger):
     result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
     mock_trigger.assert_not_awaited()
+    mock_state.acquire_lease.assert_not_awaited()
     assert result["dry_run"] is True and result["event_types"][0]["action"] == "created"
 
 
 @pytest.mark.asyncio
-async def test_a_second_real_run_is_refused_while_one_is_in_progress(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state, mock_trigger):
-    """Two runs that both read a choice list before either writes would each
-    create the same options."""
-    mock_state.set_if_absent.return_value = False
+async def test_a_second_real_run_is_refused_while_one_is_queued(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state, mock_trigger):
+    mock_state.acquire_lease.return_value = False
     result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
     assert result["status"] == "already_running"
     mock_trigger.assert_not_awaited()
@@ -1005,31 +1008,130 @@ async def test_a_run_that_cannot_be_queued_frees_the_integration_for_a_retry(int
     mock_trigger.side_effect = RuntimeError("pubsub is down")
     with pytest.raises(RuntimeError):
         await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
-    mock_state.delete_state.assert_awaited_once()
-    lock = mock_state.set_if_absent.await_args.kwargs
-    assert mock_state.delete_state.await_args.kwargs["source_id"] == lock["source_id"]
+    taken, freed = mock_state.acquire_lease.await_args.kwargs, mock_state.release_lease.await_args.kwargs
+    assert (freed["source_id"], freed["owner"]) == (taken["source_id"], taken["owner"])
+
+
+def _leases(mock_state, method):
+    return {c.kwargs["source_id"]: c.kwargs["owner"] for c in getattr(mock_state, method).await_args_list}
 
 
 @pytest.mark.asyncio
-async def test_the_queued_run_frees_the_integration_when_it_ends(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state, mock_trigger):
+async def test_the_queued_run_works_under_a_lease_of_its_own_and_clears_up(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state, mock_trigger):
     await action_create_er_event_types(integration, _worker_config(tags=["20"]))
+
     mock_trigger.assert_not_awaited()
     mock_er_admin.post_event_type.assert_awaited_once()
-    mock_state.delete_state.assert_awaited_once()
-    mock_state.set_if_absent.assert_not_awaited()
+    taken, freed = _leases(mock_state, "acquire_lease"), _leases(mock_state, "release_lease")
+    # Each attempt holds the work under its own name, not the run's: two
+    # deliveries of one message must shut each other out too.
+    assert list(taken) == ["run-in-progress"] and taken["run-in-progress"] != "run-1"
+    assert freed == {"run-in-progress": taken["run-in-progress"], "run-queued": "run-1"}
 
 
 @pytest.mark.asyncio
-async def test_the_queued_run_frees_the_integration_when_it_fails(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state):
-    mock_cmore.get_tags.side_effect = RuntimeError("cmore is down")
-    with pytest.raises(RuntimeError):
+async def test_a_queued_run_waits_its_turn_when_another_attempt_is_working(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state):
+    """A redelivery, a duplicate delivery or a run queued after the marker
+    expired finds the work in hand. It touches nothing and fails in the way
+    PubSub retries, so it runs once the other attempt is done."""
+    from app.actions.errors import ErEventTypesRunBusyError
+    from app.services.retry_policies import is_retryable_failure
+
+    mock_state.acquire_lease.return_value = False
+    with pytest.raises(ErEventTypesRunBusyError) as raised:
         await action_create_er_event_types(integration, _worker_config(tags=["20"]))
-    mock_state.delete_state.assert_awaited_once()
+    assert is_retryable_failure(raised.value) is True
+    mock_cmore.get_tags.assert_not_awaited()
+    assert _write_calls(mock_er_admin) == 0
+    # Not ours to give up: neither the other attempt's lease nor the marker
+    # for a run that still has work to do.
+    mock_state.release_lease.assert_not_awaited()
 
 
-def test_the_queue_marker_is_not_a_form_field():
-    assert CreateErEventTypesConfig.ui_schema()["queued"] == {"ui:widget": "hidden"}
-    assert CreateErEventTypesConfig(tags=["20"]).queued is False
+@pytest.mark.asyncio
+async def test_a_failure_pubsub_will_retry_keeps_the_run_marked_as_queued(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state):
+    """The message comes back, so the run is not over: letting a new one be
+    queued now would put the two side by side when it does."""
+    import httpx
+
+    request = httpx.Request("GET", "https://site.pamdas.org/api/v1.0/user/me")
+    mock_er_admin.get_me.side_effect = httpx.HTTPStatusError("boom", request=request, response=httpx.Response(503, request=request))
+    with pytest.raises(httpx.HTTPStatusError):
+        await action_create_er_event_types(integration, _worker_config(tags=["20"]))
+    assert list(_leases(mock_state, "release_lease")) == ["run-in-progress"]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_that_is_final_frees_the_integration(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state):
+    from app.actions.errors import ErEventTypesRejectedError
+
+    mock_er_admin.post_event_type.side_effect = _rejection()
+    with pytest.raises(ErEventTypesRejectedError):
+        await action_create_er_event_types(integration, _worker_config(tags=["20"]))
+    assert set(_leases(mock_state, "release_lease")) == {"run-in-progress", "run-queued"}
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_attempt_gives_up_its_lease_but_not_the_run(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state):
+    """The runner cancels a handler at its execution limit and PubSub then
+    redelivers the message."""
+    import asyncio
+
+    mock_cmore.get_tags.side_effect = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await action_create_er_event_types(integration, _worker_config(tags=["20"]))
+    assert list(_leases(mock_state, "release_lease")) == ["run-in-progress"]
+
+
+@pytest.mark.asyncio
+async def test_a_retried_run_and_a_new_request_never_work_side_by_side(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state, mock_trigger):
+    """The review's scenario, against a store that behaves like the real
+    one: a queued run fails in a way PubSub retries, the operator asks
+    again, and the old message comes back."""
+    import httpx
+
+    held = {}
+
+    async def acquire(*, source_id, owner, **_):
+        return held.setdefault(source_id, owner) == owner
+
+    async def release(*, source_id, owner, **_):
+        if held.get(source_id) == owner:
+            del held[source_id]
+            return True
+        return False
+
+    mock_state.acquire_lease.side_effect = acquire
+    mock_state.release_lease.side_effect = release
+    portal = CreateErEventTypesConfig(tags=["20"])
+
+    assert (await action_create_er_event_types(integration, portal))["status"] == "started"
+    queued = mock_trigger.await_args.kwargs["config"]
+
+    request = httpx.Request("GET", "https://site.pamdas.org/api/v1.0/user/me")
+    mock_er_admin.get_me.side_effect = httpx.HTTPStatusError("boom", request=request, response=httpx.Response(503, request=request))
+    with pytest.raises(httpx.HTTPStatusError):
+        await action_create_er_event_types(integration, queued)
+
+    # Between the failure and the redelivery the operator tries again.
+    assert (await action_create_er_event_types(integration, portal))["status"] == "already_running"
+    mock_trigger.assert_awaited_once()
+
+    # The redelivery finishes the run and only then is the integration free.
+    mock_er_admin.get_me.side_effect = None
+    await action_create_er_event_types(integration, queued)
+    assert held == {}
+    assert (await action_create_er_event_types(integration, portal))["status"] == "started"
+
+
+def test_the_run_id_is_not_a_form_field_and_the_form_still_renders():
+    """The portal's form library orders every schema property by ui:order
+    before it looks at widgets, and throws on one the order leaves out."""
+    ui = CreateErEventTypesConfig.ui_schema()
+    assert ui["run_id"] == {"ui:widget": "hidden"}
+    assert CreateErEventTypesConfig(tags=["20"]).run_id is None
+    assert sorted(ui["ui:order"]) == sorted(CreateErEventTypesConfig.schema()["properties"])
+    assert ui["ui:order"][:3] == ["tags", "share_group_label", "dry_run"]
 
 
 @pytest.mark.asyncio

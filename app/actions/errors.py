@@ -20,3 +20,13 @@ class ErEventTypesRejectedError(IntegrationError):
     judged retryable, and a retry sends the same refused payload again."""
     error_type = "bad_response"
     default_title = "EarthRanger rejected an event type"
+
+
+class ErEventTypesRunBusyError(IntegrationError):
+    """A queued run found another attempt already at work on the same
+    integration. Nothing is wrong and nothing was touched; the message
+    should come back later. "rate_limit" is the template's one category that
+    means "try again later" whatever else the error carries, which is what
+    makes the runner ask PubSub to redeliver."""
+    error_type = "rate_limit"
+    default_title = "Another run is still creating event types"

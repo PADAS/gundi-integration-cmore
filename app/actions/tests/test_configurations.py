@@ -155,7 +155,7 @@ def test_create_er_event_types_config_fields_and_order():
     assert issubclass(CreateErEventTypesConfig, GenericActionConfiguration)
     assert issubclass(CreateErEventTypesConfig, ExecutableActionMixin)
     ui = CreateErEventTypesConfig.ui_schema()
-    assert ui["ui:order"] == ["tags", "share_group_label", "dry_run"]
+    assert ui["ui:order"] == ["tags", "share_group_label", "dry_run", "run_id"]
     assert ui["tags"]["items"]["gundi:reference"] == _reference("list_tag_names")
     assert "ui:widget" not in ui["tags"]["items"]
 
