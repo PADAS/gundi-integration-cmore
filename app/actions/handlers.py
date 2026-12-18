@@ -1348,6 +1348,12 @@ async def _ensure_category(
     return {"value": value, "display": display, "action": "created"}
 
 
+# One refused option is stepped over. This many in a row means the cause is
+# the list, and a long list would otherwise be sent to the end one doomed
+# request at a time.
+_CHOICE_REFUSALS_BEFORE_GIVING_UP = 3
+
+
 async def _apply_choices(
     er: ErAdminClient, records_by_field: Dict[str, List[dict]], dry_run: bool, counts: dict
 ) -> Tuple[Dict[str, List[str]], Dict[str, dict]]:
@@ -1362,7 +1368,10 @@ async def _apply_choices(
     def refused(field_key_name: str, exc: Exception) -> None:
         entry = refused_by_field.setdefault(
             field_key_name,
-            {"error": _er_error_text(exc), "status_code": exc.response.status_code, "refusals": 0},
+            {
+                "error": _er_error_text(exc), "status_code": exc.response.status_code,
+                "refusals": 0, "not_attempted": 0,
+            },
         )
         entry["refusals"] += 1
 
@@ -1377,7 +1386,8 @@ async def _apply_choices(
         plan = plan_choice_additions(existing, desired)
         if plan.stale:
             stale_by_field[field_key_name] = plan.stale
-        for payload in plan.creates:
+        refused_in_a_row = 0
+        for position, payload in enumerate(plan.creates):
             if not dry_run:
                 try:
                     await er.post_choice(payload)
@@ -1385,7 +1395,14 @@ async def _apply_choices(
                     if not _is_er_rejection(exc):
                         raise
                     refused(field_key_name, exc)
+                    refused_in_a_row += 1
+                    if refused_in_a_row == _CHOICE_REFUSALS_BEFORE_GIVING_UP:
+                        # It is the list EarthRanger will not have, not one
+                        # option: the rest would be refused the same way.
+                        refused_by_field[field_key_name]["not_attempted"] = len(plan.creates) - position - 1
+                        break
                     continue
+                refused_in_a_row = 0
             counts["created"] += 1
     return stale_by_field, refused_by_field
 
