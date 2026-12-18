@@ -507,7 +507,8 @@ class CreateErEventTypesConfig(GenericActionConfiguration, ExecutableActionMixin
         "CMORE tag you select, on the EarthRanger site connected to this "
         "destination. Events reported with these types are sent to CMORE with "
         "no mapping to configure. Run it with Preview only first to check "
-        "permissions."
+        "permissions. A real run carries on after this form answers: its "
+        "result appears in the activity log."
     )
 
 
@@ -538,12 +539,21 @@ class CreateErEventTypesConfig(GenericActionConfiguration, ExecutableActionMixin
             "would be created or updated, without writing anything."
         ),
     )
+    # Not a form field. The portal's request is cut off after 60 s and a real
+    # run can take minutes, so the handler hands a real run to the runner's
+    # commands topic with this set; the run that arrives with it set does the
+    # work, and the id names the run in the state store. See
+    # action_create_er_event_types.
+    run_id: Optional[str] = None
 
     @classmethod
     def ui_schema(cls, *args, **kwargs):
         base = super().ui_schema(*args, **kwargs)
         base.update({
-            "ui:order": ["tags", "share_group_label", "dry_run"],
+            # Every property, hidden ones too: the portal's form library
+            # orders all of them before it looks at widgets, and throws on
+            # one the order leaves out.
+            "ui:order": ["tags", "share_group_label", "dry_run", "run_id"],
             "tags": {
                 "items": {
                     "ui:placeholder": "e.g. 8443 or Rhino Carcass",
@@ -553,5 +563,6 @@ class CreateErEventTypesConfig(GenericActionConfiguration, ExecutableActionMixin
                 },
             },
             "share_group_label": {"ui:placeholder": "e.g. Lapalala CMORE"},
+            "run_id": {"ui:widget": "hidden"},
         })
         return base

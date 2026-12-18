@@ -6,6 +6,7 @@ import mimetypes
 import os
 import re
 import traceback
+import uuid
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -49,9 +50,12 @@ from app.datasource.schemas import (
 )
 from app.datasource.tag_index import TagIndex, TagIndexData, tag_index, _build_index
 from app.services.activity_logger import activity_logger, ephemeral_run, log_action_activity
+from app import settings
+from app.services.action_scheduler import trigger_action
 from app.services.errors import IntegrationConfigurationError
+from app.actions.errors import ErEventTypesRejectedError, ErEventTypesRunBusyError
 from app.services.redaction import redact_body, redact_text
-from app.actions.errors import ErEventTypesRejectedError
+from app.services.retry_policies import is_retryable_failure
 from app.services.cloud_storage import download_attachment
 from .errors import IntegrationDependencyNotReadyError
 from .state import CmoreStateManager
@@ -1348,6 +1352,9 @@ async def _ensure_category(
     return {"value": value, "display": display, "action": "created"}
 
 
+# EarthRanger choice lists read at the same time: enough to take a preview's
+# lookups from tens of seconds to a few, few enough not to lean on the site.
+_CHOICE_READS_AT_ONCE = 8
 # One refused option is stepped over. This many in a row means the cause is
 # the list, and a long list would otherwise be sent to the end one doomed
 # request at a time.
@@ -1375,13 +1382,24 @@ async def _apply_choices(
         )
         entry["refusals"] += 1
 
+    # The lookups are reads and overlap; the writes below keep their order.
+    reading = asyncio.Semaphore(_CHOICE_READS_AT_ONCE)
+
+    async def read(field_key_name: str):
+        """The field's choices, or the refusal EarthRanger answered with."""
+        async with reading:
+            try:
+                return await er.get_choices(field_key_name)
+            except Exception as exc:
+                if not _is_er_rejection(exc):
+                    raise
+                return exc
+
+    existing_by_field = dict(zip(records_by_field, await asyncio.gather(*(read(k) for k in records_by_field))))
     for field_key_name, desired in records_by_field.items():
-        try:
-            existing = await er.get_choices(field_key_name)
-        except Exception as exc:
-            if not _is_er_rejection(exc):
-                raise
-            refused(field_key_name, exc)
+        existing = existing_by_field[field_key_name]
+        if isinstance(existing, Exception):
+            refused(field_key_name, existing)
             continue
         plan = plan_choice_additions(existing, desired)
         if plan.stale:
@@ -1448,6 +1466,27 @@ def _field_record_key(site_root: str, type_value: str) -> str:
     return f"{site_root}|{type_value}"
 
 
+# Two runs must never work on one integration side by side: both would read
+# a choice list before either wrote, and each create the same options. Two
+# leases in the state store keep them apart, each held under its owner's
+# name so nobody can give up one that is not theirs.
+#
+# "run-queued" belongs to a run (its run_id) from the moment the portal's
+# request queues it until the run is over, so a second click queues nothing.
+# A failure PubSub will retry does not end the run: the message comes back.
+#
+# "run-in-progress" belongs to one attempt at the work. Every delivery takes
+# it before touching anything, whatever the first lease says, because
+# deliveries can overlap without a second click: PubSub redelivers, may
+# deliver twice, and the first lease can expire while a message waits.
+_RUN_QUEUED_SOURCE_ID = "run-queued"
+_RUN_IN_PROGRESS_SOURCE_ID = "run-in-progress"
+# Longer than an attempt can last, so only a dead holder's lease expires.
+_ATTEMPT_LEASE_SECONDS = settings.MAX_ACTION_EXECUTION_TIME + 60
+# A run that keeps being redelivered outlives one attempt.
+_QUEUED_LEASE_SECONDS = settings.MAX_ACTION_EXECUTION_TIME * 2
+
+
 @action_title("Create EarthRanger event types")
 @activity_logger()
 async def action_create_er_event_types(
@@ -1457,11 +1496,94 @@ async def action_create_er_event_types(
     selected CMORE tag, on the EarthRanger provider connected to this
     destination. Generated types are delivered by naming convention, so
     they need no event_type_to_tag entry. Every step is idempotent; a run
-    that fails part-way can simply be re-run."""
+    that fails part-way can simply be re-run.
+
+    A preview runs in the caller's request. A real run does not: the portal's
+    request is cut off after 60 s and a first run can take minutes, and the
+    service only has CPU while a request is open, so the work cannot simply
+    carry on after answering. The run is handed to the runner's commands
+    topic instead, which delivers it back as a request of its own (with a
+    ``run_id``), and the caller is told to watch the activity log."""
     if ephemeral_run.get():
         raise IntegrationConfigurationError(
             "This action writes to EarthRanger and only runs on a saved integration"
         )
+    if action_config.dry_run:
+        return await _create_er_event_types(integration, action_config)
+    if action_config.run_id:
+        return await _run_queued_er_event_types(integration, action_config)
+    return await _queue_er_event_types_run(integration, action_config)
+
+
+def _run_lease(integration: Integration, source_id: str, owner: str) -> dict:
+    return dict(
+        integration_id=str(integration.id), action_id=CREATE_ER_EVENT_TYPES_ACTION_ID,
+        source_id=source_id, owner=owner,
+    )
+
+
+async def _queue_er_event_types_run(integration: Integration, action_config: CreateErEventTypesConfig) -> dict:
+    run_id = uuid.uuid4().hex
+    queued = _run_lease(integration, _RUN_QUEUED_SOURCE_ID, run_id)
+    if not await state_manager.acquire_lease(**queued, ttl_seconds=_QUEUED_LEASE_SECONDS):
+        return {
+            "status": "already_running",
+            "message": (
+                "A run for this integration is already in progress. Its result will appear in the "
+                "activity log; start another once it has finished."
+            ),
+        }
+    try:
+        await trigger_action(
+            integration_id=str(integration.id),
+            action_id=CREATE_ER_EVENT_TYPES_ACTION_ID,
+            config=action_config.copy(update={"run_id": run_id}),
+        )
+    except Exception:
+        await state_manager.release_lease(**queued)
+        raise
+    await log_action_activity(
+        integration_id=str(integration.id),
+        action_id=CREATE_ER_EVENT_TYPES_ACTION_ID,
+        title=f"Started creating EarthRanger event types for {len(action_config.tags)} CMORE tags",
+        level=LogLevel.INFO,
+        data={"tags": action_config.tags},
+    )
+    return {
+        "status": "started",
+        "message": (
+            "Creating the event types has started and can take a few minutes. "
+            "The result will appear in this integration's activity log."
+        ),
+    }
+
+
+async def _run_queued_er_event_types(integration: Integration, action_config: CreateErEventTypesConfig) -> dict:
+    """One delivery of a queued run: do the work under an attempt lease."""
+    attempt = _run_lease(integration, _RUN_IN_PROGRESS_SOURCE_ID, uuid.uuid4().hex)
+    if not await state_manager.acquire_lease(**attempt, ttl_seconds=_ATTEMPT_LEASE_SECONDS):
+        raise ErEventTypesRunBusyError(
+            "Another run is still creating event types for this integration; this one will start when it is done"
+        )
+    # Over unless the failure is one PubSub retries. A cancellation (the
+    # runner's execution limit) is retried as well, and leaves this False.
+    run_is_over = False
+    try:
+        result = await _create_er_event_types(integration, action_config)
+        run_is_over = True
+        return result
+    except Exception as exc:
+        run_is_over = not is_retryable_failure(exc)
+        raise
+    finally:
+        await state_manager.release_lease(**attempt)
+        if run_is_over:
+            await state_manager.release_lease(
+                **_run_lease(integration, _RUN_QUEUED_SOURCE_ID, action_config.run_id)
+            )
+
+
+async def _create_er_event_types(integration: Integration, action_config: CreateErEventTypesConfig) -> dict:
     auth = _get_auth_config(integration)
     group = int(auth.owner_group_id)
     dry_run = action_config.dry_run

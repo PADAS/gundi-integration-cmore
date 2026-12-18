@@ -90,3 +90,47 @@ async def test_set_state_with_ttl_writes_the_key_and_value_the_template_writes(m
 
     assert cmore_call.args == template_call.args
     assert cmore_call.kwargs == {"ex": 60}
+
+
+@pytest.mark.asyncio
+async def test_acquire_lease_sets_the_key_only_if_absent_under_the_owners_name(mocker, mock_redis):
+    from app.actions.state import CmoreStateManager
+
+    mocker.patch("app.services.state.redis", mock_redis)
+    mock_redis.Redis.return_value.set = mocker.AsyncMock(return_value=True)
+    manager = CmoreStateManager()
+    got = await manager.acquire_lease(
+        integration_id="int-1", action_id="create_er_event_types", source_id="run-in-progress",
+        owner="attempt-1", ttl_seconds=600,
+    )
+    assert got is True
+    mock_redis.Redis.return_value.set.assert_awaited_once_with(
+        "integration_state.int-1.create_er_event_types.run-in-progress", "attempt-1", ex=600, nx=True,
+    )
+    mock_redis.Redis.return_value.set.return_value = None
+    assert await manager.acquire_lease(
+        integration_id="int-1", action_id="create_er_event_types", source_id="run-in-progress",
+        owner="attempt-2", ttl_seconds=600,
+    ) is False
+
+
+@pytest.mark.asyncio
+async def test_release_lease_deletes_the_key_only_for_its_owner(mocker, mock_redis):
+    """Compare and delete in one step on the server: a lease that expired
+    and was taken by another attempt must not be deleted by the late one."""
+    from app.actions.state import CmoreStateManager
+
+    mocker.patch("app.services.state.redis", mock_redis)
+    mock_redis.Redis.return_value.eval = mocker.AsyncMock(return_value=1)
+    manager = CmoreStateManager()
+    released = await manager.release_lease(
+        integration_id="int-1", action_id="create_er_event_types", source_id="run-in-progress", owner="attempt-1",
+    )
+    assert released is True
+    script, numkeys, key, owner = mock_redis.Redis.return_value.eval.await_args.args
+    assert numkeys == 1 and key == "integration_state.int-1.create_er_event_types.run-in-progress" and owner == "attempt-1"
+    assert "get" in script.lower() and "del" in script.lower() and "ARGV[1]" in script
+    mock_redis.Redis.return_value.eval.return_value = 0
+    assert await manager.release_lease(
+        integration_id="int-1", action_id="create_er_event_types", source_id="run-in-progress", owner="attempt-9",
+    ) is False

@@ -17,6 +17,13 @@ from app.services.errors import IntegrationConfigurationError
 FIXTURE = pathlib.Path(__file__).parent.parent.parent / "datasource" / "tests" / "fixtures" / "cmore_tags_sample.json"
 RAW_TAGS = json.loads(FIXTURE.read_text())
 
+def _worker_config(**kwargs) -> CreateErEventTypesConfig:
+    """The config the runner's own queue delivers: the run does the work in
+    this request. What the portal sends (no ``run_id``) only hands a real
+    run to that queue; see the hand-off tests at the end of this file."""
+    return CreateErEventTypesConfig(**{"run_id": "run-1", **kwargs})
+
+
 ER_INTEGRATION_ID = "11111111-1111-1111-1111-111111111111"
 # What user/me reports for a user who may create the category (and therefore
 # gets its per-category permission set). EarthRanger never reports choice
@@ -101,6 +108,8 @@ def mock_state(mocker):
     state = MagicMock()
     state.get_state = AsyncMock(return_value={})
     state.set_state = AsyncMock()
+    state.acquire_lease = AsyncMock(return_value=True)
+    state.release_lease = AsyncMock(return_value=True)
     mocker.patch("app.actions.handlers.state_manager", state)
     return state
 
@@ -149,7 +158,7 @@ async def test_refuses_ephemeral_runs(integration, mock_gundi, mock_er_admin, mo
     token = ephemeral_run.set(True)
     try:
         with pytest.raises(IntegrationConfigurationError, match="saved integration"):
-            await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+            await action_create_er_event_types(integration, _worker_config(tags=["20"], dry_run=True))
     finally:
         ephemeral_run.reset(token)
     mock_gundi.cls.assert_not_called()
@@ -157,7 +166,7 @@ async def test_refuses_ephemeral_runs(integration, mock_gundi, mock_er_admin, mo
 
 @pytest.mark.asyncio
 async def test_resolves_the_single_connected_er_provider(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
-    await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+    await action_create_er_event_types(integration, _worker_config(tags=["20"], dry_run=True))
     mock_gundi.get_connections.assert_awaited_once_with(
         params={"destination_id": str(integration.id), "provider_type": "earth_ranger"}
     )
@@ -177,7 +186,7 @@ async def test_ignores_non_earthranger_providers_the_server_returns(integration,
     other = _connection(str(uuid.uuid4()))
     other["provider"]["type"]["value"] = "inreach"
     mock_gundi.get_connections.return_value = [Connection.parse_obj(other), Connection.parse_obj(_connection())]
-    await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+    await action_create_er_event_types(integration, _worker_config(tags=["20"], dry_run=True))
     mock_gundi.get_integration_details.assert_awaited_once_with(ER_INTEGRATION_ID)
 
 
@@ -185,7 +194,7 @@ async def test_ignores_non_earthranger_providers_the_server_returns(integration,
 async def test_fails_with_no_provider(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
     mock_gundi.get_connections.return_value = []
     with pytest.raises(IntegrationConfigurationError, match="found 0 EarthRanger provider"):
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+        await action_create_er_event_types(integration, _worker_config(tags=["20"], dry_run=True))
     mock_er_admin.cls.assert_not_called()
 
 
@@ -198,7 +207,7 @@ async def test_fails_with_two_providers(integration, mock_gundi, mock_er_admin, 
         Connection.parse_obj(_connection(str(uuid.uuid4()))),
     ]
     with pytest.raises(IntegrationConfigurationError, match="found 2 EarthRanger provider"):
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+        await action_create_er_event_types(integration, _worker_config(tags=["20"], dry_run=True))
 
 
 @pytest.mark.asyncio
@@ -206,7 +215,7 @@ async def test_username_password_provider_is_passed_through(integration, mock_gu
     mock_gundi.get_integration_details.return_value = _er_integration(
         {"authentication_type": "username_password", "username": "u", "password": "p"}
     )
-    await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+    await action_create_er_event_types(integration, _worker_config(tags=["20"], dry_run=True))
     kwargs = mock_er_admin.cls.call_args.kwargs
     assert kwargs["username"] == "u" and kwargs["password"] == "p" and kwargs["token"] is None
 
@@ -217,7 +226,7 @@ async def test_malformed_provider_url_is_a_configuration_error(integration, mock
         {"authentication_type": "token", "token": "t"}, base_url="site.pamdas.org"
     )
     with pytest.raises(IntegrationConfigurationError, match="site URL"):
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+        await action_create_er_event_types(integration, _worker_config(tags=["20"], dry_run=True))
 
 
 @pytest.mark.asyncio
@@ -225,7 +234,7 @@ async def test_missing_category_add_permission_fails_before_any_write(integratio
     """No category yet: creating it needs activity.add_eventcategory."""
     mock_er_admin.get_me.return_value = {"username": "ingest", "permissions": {"eventtype": ["view"]}}
     with pytest.raises(IntegrationConfigurationError) as exc:
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["20"]))
     message = str(exc.value)
     assert "'ingest'" in message and "eventcategory: add" in message
     assert _write_calls(mock_er_admin) == 0
@@ -238,12 +247,12 @@ async def test_existing_category_requires_its_per_category_permissions(integrati
     mock_er_admin.get_event_categories.return_value = [{"value": "cmore_7932", "display": "Old"}]
     mock_er_admin.get_me.return_value = {"username": "ingest", "permissions": {"eventcategory": ["add"]}}
     with pytest.raises(IntegrationConfigurationError, match="cmore_7932: change, view"):
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["20"]))
     assert _write_calls(mock_er_admin) == 0
 
     # With the category permissions, no model permission is needed at all.
     mock_er_admin.get_me.return_value = {"username": "ingest", "permissions": dict(CATEGORY_PERMISSIONS)}
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"]))
     assert result["earthranger"]["permissions_ok"] is True
 
 
@@ -251,7 +260,7 @@ async def test_existing_category_requires_its_per_category_permissions(integrati
 async def test_superuser_passes_the_preflight_without_listed_permissions(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
     mock_er_admin.get_me.return_value = {"username": "admin", "is_superuser": True, "permissions": {}}
     mock_er_admin.can_add_choices.return_value = False
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"], dry_run=True))
     assert result["earthranger"] == {"site": "https://site.pamdas.org", "username": "admin", "permissions_ok": True}
 
 
@@ -262,7 +271,7 @@ async def test_choice_permissions_are_probed_not_read_from_user_me(integration, 
     mock_er_admin.can_add_choices.return_value = False
     mock_er_admin.can_change_choices.return_value = False
     with pytest.raises(IntegrationConfigurationError, match="choice: add, change"):
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["20"]))
     assert _write_calls(mock_er_admin) == 0
 
 
@@ -276,7 +285,7 @@ async def test_a_403_on_a_write_becomes_a_configuration_error_with_the_partial_r
         "forbidden", request=request, response=httpx.Response(403, request=request)
     )
     with pytest.raises(IntegrationConfigurationError, match="HTTP 403"):
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["20"]))
     partial = next(c for c in activity_log.await_args_list if c.kwargs["level"] == LogLevel.ERROR)
     assert partial.kwargs["data"]["failed_event_type"] == "cmore_7932_20_evidence_of_poacher"
     assert partial.kwargs["data"]["event_types_completed"] == []
@@ -294,7 +303,7 @@ async def test_other_write_failures_log_the_partial_result_and_propagate(integra
         httpx.HTTPStatusError("boom", request=request, response=httpx.Response(500, request=request)),
     ]
     with pytest.raises(httpx.HTTPStatusError):
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["20", "43"]))
     partial = next(c for c in activity_log.await_args_list if c.kwargs["level"] == LogLevel.ERROR)
     assert [et["value"] for et in partial.kwargs["data"]["event_types_completed"]] == ["cmore_7932_20_evidence_of_poacher"]
     assert partial.kwargs["data"]["failed_event_type"] == "cmore_7932_43_poached_animal"
@@ -302,7 +311,7 @@ async def test_other_write_failures_log_the_partial_result_and_propagate(integra
 
 @pytest.mark.asyncio
 async def test_preflight_passes_and_reports(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"], dry_run=True))
     assert result["earthranger"] == {"site": "https://site.pamdas.org", "username": "ingest", "permissions_ok": True}
     assert result["dry_run"] is True
 
@@ -341,13 +350,13 @@ def _existing_type(value="cmore_7932_20_old_name", keys=("f261_old_key",)):
 @pytest.mark.asyncio
 async def test_unknown_tag_ref_fails_before_any_write(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
     with pytest.raises(IntegrationConfigurationError, match="not found"):
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["No Such Tag"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["No Such Tag"]))
     assert _write_calls(mock_er_admin) == 0
 
 
 @pytest.mark.asyncio
 async def test_dry_run_builds_but_writes_nothing(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"], dry_run=True))
     assert result["dry_run"] is True
     assert result["category"] == {"value": "cmore_7932", "display": "CMORE group 7932", "action": "created"}
     et = result["event_types"][0]
@@ -359,7 +368,7 @@ async def test_dry_run_builds_but_writes_nothing(integration, mock_gundi, mock_e
 
 @pytest.mark.asyncio
 async def test_first_run_creates_category_type_and_choices(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"]))
     mock_er_admin.post_event_category.assert_awaited_once_with(
         {"value": "cmore_7932", "display": "CMORE group 7932", "is_active": True}
     )
@@ -376,7 +385,7 @@ async def test_first_run_creates_category_type_and_choices(integration, mock_gun
 @pytest.mark.asyncio
 async def test_share_group_label_names_the_category(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
     await action_create_er_event_types(
-        integration, CreateErEventTypesConfig(tags=["20"], share_group_label="Lapalala CMORE")
+        integration, _worker_config(tags=["20"], share_group_label="Lapalala CMORE")
     )
     assert mock_er_admin.post_event_category.await_args.args[0]["display"] == "Lapalala CMORE"
 
@@ -398,7 +407,7 @@ async def test_second_run_keeps_the_existing_field_and_adds_the_new_ones(integra
         {"id": str(i), "value": slugify(lk["value"]), "display": lk["value"], "is_active": True, "ordernum": lk["order"]}
         for i, lk in enumerate(field["lookups"])
     ]
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"]))
     mock_er_admin.post_event_type.assert_not_awaited()
     value, payload = mock_er_admin.patch_event_type.await_args.args
     assert value == "cmore_7932_20_old_name"
@@ -446,7 +455,7 @@ async def test_rerun_with_nothing_new_leaves_the_edited_type_alone(integration, 
     mock_er_admin.get_event_types.return_value = [_edited_type()]
     mock_state.get_state.return_value = {"field_ids": [261, 262, 263, 264, 265]}
 
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"]))
 
     mock_er_admin.patch_event_type.assert_not_awaited()
     mock_er_admin.post_event_type.assert_not_awaited()
@@ -469,7 +478,7 @@ async def test_rerun_adds_a_field_new_in_cmore_and_keeps_every_edit(integration,
     mock_er_admin.get_event_types.return_value = [site]
     mock_state.get_state.return_value = {"field_ids": [261, 262, 263, 264]}  # 265 is new in CMORE
 
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"]))
 
     value, payload = mock_er_admin.patch_event_type.await_args.args
     assert value == "cmore_7932_20_evidence_of_poacher" and set(payload) == {"schema"}
@@ -501,7 +510,7 @@ async def test_rerun_only_adds_choices_and_reports_stale_ones(integration, mock_
     ] + [{"id": "x", "value": "site_only_option", "display": "Ours", "is_active": True, "ordernum": 1}]
     mock_er_admin.get_choices.return_value = site_choices
 
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"]))
 
     mock_er_admin.patch_choice.assert_not_awaited()
     assert mock_er_admin.post_choice.await_count == 1
@@ -512,10 +521,10 @@ async def test_rerun_only_adds_choices_and_reports_stale_ones(integration, mock_
 
 @pytest.mark.asyncio
 async def test_the_record_of_generated_fields_is_written_after_a_run_not_a_preview(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state):
-    await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+    await action_create_er_event_types(integration, _worker_config(tags=["20"], dry_run=True))
     mock_state.set_state.assert_not_awaited()
 
-    await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    await action_create_er_event_types(integration, _worker_config(tags=["20"]))
     mock_state.set_state.assert_awaited_once_with(
         integration_id=str(integration.id), action_id="create_er_event_types",
         source_id="https://site.pamdas.org|cmore_7932_20_evidence_of_poacher", state={"field_ids": [261, 262, 263, 264, 265]},
@@ -535,7 +544,7 @@ async def test_rerun_skips_a_type_whose_schema_cannot_be_read(integration, mock_
     mock_er_admin.get_event_types.return_value = [site]
     mock_state.get_state.return_value = {"field_ids": [261, 262, 263, 264, 265]}
 
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"]))
 
     mock_er_admin.patch_event_type.assert_not_awaited()
     mock_er_admin.post_event_type.assert_not_awaited()
@@ -560,7 +569,7 @@ async def test_rerun_on_a_form_the_reserve_emptied_is_unchanged_not_skipped(inte
     mock_er_admin.get_event_types.return_value = [site]
     mock_state.get_state.return_value = {"field_ids": [261, 262, 263, 264, 265]}
 
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"]))
 
     mock_er_admin.patch_event_type.assert_not_awaited()
     et = result["event_types"][0]
@@ -581,7 +590,7 @@ async def test_rerun_keeps_syncing_options_of_a_field_moved_into_a_conditional_s
     mock_er_admin.get_event_types.return_value = [site]
     mock_state.get_state.return_value = {"field_ids": [261, 262, 263, 264, 265]}
 
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"]))
 
     mock_er_admin.patch_event_type.assert_not_awaited()
     mock_er_admin.get_choices.assert_any_await("f261_evidence_type")
@@ -604,7 +613,7 @@ async def test_options_of_a_lookup_cmore_dropped_are_all_reported_stale(integrat
          {"id": "2", "value": "off", "display": "Off", "is_active": False, "ordernum": 2}] if key == "f900_old_lookup" else []
     )
 
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"]))
 
     assert all(c.args[0]["field"] != "f900_old_lookup" for c in mock_er_admin.post_choice.await_args_list)
     assert result["event_types"][0]["stale_options"]["f900_old_lookup"] == ["gone"]
@@ -620,7 +629,7 @@ async def test_the_record_is_written_before_the_choices_so_a_choice_failure_keep
     mock_er_admin.post_choice.side_effect = httpx.HTTPStatusError("boom", request=request, response=httpx.Response(500, request=request))
 
     with pytest.raises(httpx.HTTPStatusError):
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["20"]))
 
     mock_er_admin.post_event_type.assert_awaited_once()
     mock_state.set_state.assert_awaited_once()
@@ -640,7 +649,7 @@ async def test_rerun_adds_the_first_fields_to_a_type_generated_with_none(integra
     mock_er_admin.get_event_types.return_value = [site]
     mock_state.get_state.return_value = {"field_ids": []}
 
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"]))
 
     value, payload = mock_er_admin.patch_event_type.await_args.args
     assert value == "cmore_7932_20_evidence_of_poacher"
@@ -660,7 +669,7 @@ async def test_rerun_without_a_record_warns_that_it_trusts_the_site(integration,
     mock_state.get_state.return_value = {}
     from gundi_core.schemas.v2 import LogLevel
 
-    await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    await action_create_er_event_types(integration, _worker_config(tags=["20"]))
 
     warnings = [c.kwargs for c in activity_log.await_args_list if c.kwargs.get("level") == LogLevel.WARNING]
     assert any("no record" in w["title"] for w in warnings), [w["title"] for w in warnings]
@@ -676,7 +685,7 @@ async def test_the_record_keeps_fields_cmore_has_since_dropped(integration, mock
     mock_er_admin.get_event_types.return_value = [_edited_type()]
     mock_state.get_state.return_value = {"field_ids": [261, 262, 263, 264, 265, 999]}
 
-    await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    await action_create_er_event_types(integration, _worker_config(tags=["20"]))
 
     assert mock_state.set_state.await_args.kwargs["state"] == {"field_ids": [261, 262, 263, 264, 265, 999]}
 
@@ -695,7 +704,7 @@ async def test_second_run_reads_the_schema_earthranger_returns_as_a_json_string(
     existing["schema"] = _json.dumps(existing["schema"], indent=2)
     mock_er_admin.get_event_types.return_value = [existing, {"value": "rhino_carcass", "schema": "not json"}]
 
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"]))
 
     mock_er_admin.post_event_type.assert_not_awaited()
     value, payload = mock_er_admin.patch_event_type.await_args.args
@@ -708,14 +717,14 @@ async def test_second_run_reads_the_schema_earthranger_returns_as_a_json_string(
 async def test_existing_category_is_not_rewritten(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
     mock_er_admin.get_event_categories.return_value = [{"value": "cmore_7932", "display": "Old"}]
     mock_er_admin.get_me.return_value = {"username": "ingest", "permissions": dict(CATEGORY_PERMISSIONS)}
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"]))
     mock_er_admin.post_event_category.assert_not_awaited()
     assert result["category"] == {"value": "cmore_7932", "display": "Old", "action": "unchanged"}
 
 
 @pytest.mark.asyncio
 async def test_result_lists_skipped_and_shallow_fields(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "Poached Animal"], dry_run=True))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20", "Poached Animal"], dry_run=True))
     by_value = {et["value"]: et for et in result["event_types"]}
     evidence = by_value["cmore_7932_20_evidence_of_poacher"]
     assert evidence["skipped"][0]["name"] == "Reported By"
@@ -727,7 +736,7 @@ async def test_result_lists_skipped_and_shallow_fields(integration, mock_gundi, 
 async def test_activity_log_summarises_the_run(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
     from gundi_core.schemas.v2 import LogLevel
 
-    await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    await action_create_er_event_types(integration, _worker_config(tags=["20"]))
     levels = [c.kwargs["level"] for c in activity_log.await_args_list]
     assert LogLevel.INFO in levels and LogLevel.WARNING in levels
     summary = next(c for c in activity_log.await_args_list if c.kwargs["level"] == LogLevel.INFO)
@@ -768,7 +777,7 @@ async def test_flags_a_tag_already_mapped_from_a_hand_built_type_and_creates_it_
         {"event_type": "snare_found", "tag": "Evidence of Poacher"},
         {"event_type": "poached_animal_rep", "tag": "43"},
     ])
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"]))
 
     mock_er_admin.post_event_type.assert_awaited_once()
     assert result["event_types"][0]["mapped_by_hand"] == ["poacher_evidence", "snare_found"]
@@ -787,13 +796,13 @@ async def test_an_explicit_mapping_for_the_generated_type_is_not_an_overlap(
     integration = _with_deliver_mappings(integration, [
         {"event_type": "cmore_7932_20_evidence_of_poacher", "tag": "20"},
     ])
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"], dry_run=True))
     assert result["event_types"][0]["mapped_by_hand"] == []
 
 
 @pytest.mark.asyncio
 async def test_no_deliver_config_means_no_overlap(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"], dry_run=True))
     assert result["event_types"][0]["mapped_by_hand"] == []
 
 
@@ -806,7 +815,7 @@ async def test_only_the_entry_delivery_uses_counts_as_an_overlap(integration, mo
         {"event_type": "snare_found", "tag": "43"},
         {"event_type": "snare_found", "tag": "20"},
     ])
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20"], dry_run=True))
     assert result["event_types"][0]["mapped_by_hand"] == []
 
 
@@ -817,7 +826,7 @@ async def test_a_generated_type_routed_to_another_tag_counts_as_an_overlap(integ
     integration = _with_deliver_mappings(integration, [
         {"event_type": "cmore_7932_20_evidence_of_poacher", "tag": "43"},
     ])
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["43"], dry_run=True))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["43"], dry_run=True))
     assert result["event_types"][0]["mapped_by_hand"] == ["cmore_7932_20_evidence_of_poacher"]
 
 
@@ -830,14 +839,14 @@ async def test_overlap_warning_is_logged_only_when_the_type_is_created(integrati
     def overlap_warnings():
         return [c for c in activity_log.await_args_list if "already mapped" in c.kwargs.get("title", "")]
 
-    preview = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+    preview = await action_create_er_event_types(integration, _worker_config(tags=["20"], dry_run=True))
     assert preview["event_types"][0]["mapped_by_hand"] == ["poacher_evidence"]
     assert overlap_warnings() == []
 
     mock_er_admin.get_event_categories.return_value = [{"value": "cmore_7932", "display": "CMORE group 7932"}]
     mock_er_admin.get_me.return_value = {"username": "ingest", "permissions": dict(CATEGORY_PERMISSIONS)}
     mock_er_admin.get_event_types.return_value = [_existing_type()]
-    rerun = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    rerun = await action_create_er_event_types(integration, _worker_config(tags=["20"]))
     assert rerun["event_types"][0]["action"] == "updated"
     assert rerun["event_types"][0]["mapped_by_hand"] == ["poacher_evidence"]
     assert overlap_warnings() == []
@@ -857,7 +866,7 @@ async def test_overlap_warning_survives_a_failure_after_the_type_is_created(inte
         "boom", request=request, response=httpx.Response(500, request=request)
     )
     with pytest.raises(httpx.HTTPStatusError):
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["20"]))
 
     mock_er_admin.post_event_type.assert_awaited_once()
     warnings = [c for c in activity_log.await_args_list if "already mapped" in c.kwargs.get("title", "")]
@@ -883,7 +892,7 @@ async def test_a_rejected_type_does_not_stop_the_types_after_it(integration, moc
 
     mock_er_admin.post_event_type.side_effect = [{}, _rejection(), {}]
     with pytest.raises(ErEventTypesRejectedError) as raised:
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43", "29"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["20", "43", "29"]))
 
     assert mock_er_admin.post_event_type.await_count == 3
     assert "Poached Animal" in str(raised.value)
@@ -912,7 +921,7 @@ async def test_a_rejected_type_keeps_no_field_record(integration, mock_gundi, mo
 
     mock_er_admin.post_event_type.side_effect = _rejection()
     with pytest.raises(ErEventTypesRejectedError):
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["20"]))
     mock_state.set_state.assert_not_awaited()
     mock_er_admin.post_choice.assert_not_awaited()
 
@@ -927,7 +936,7 @@ async def test_a_failure_that_stops_the_run_logs_what_earthranger_said(integrati
         "boom", request=request, response=httpx.Response(500, request=request, text="database is on fire")
     )
     with pytest.raises(httpx.HTTPStatusError):
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["20", "43"]))
     mock_er_admin.post_event_type.assert_awaited_once()
     partial = next(c for c in activity_log.await_args_list if c.kwargs["level"] == LogLevel.ERROR)
     assert "database is on fire" in partial.kwargs["data"]["error"]
@@ -943,7 +952,7 @@ async def test_a_run_with_rejected_types_is_not_worth_redelivering(integration, 
 
     mock_er_admin.post_event_type.side_effect = [{}, _rejection()]
     with pytest.raises(ErEventTypesRejectedError) as raised:
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["20", "43"]))
     assert raised.value.status_code == 400
     assert is_retryable_failure(raised.value) is False
 
@@ -972,7 +981,7 @@ async def test_a_refused_choice_does_not_make_the_type_it_belongs_to_rejected(in
 
     mock_er_admin.post_choice.side_effect = [_http_error(400, CHOICES_URL, '{"value": ["not a valid slug"]}')] + [{}] * 200
     with pytest.raises(ErEventTypesRejectedError) as raised:
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["43", "20"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["43", "20"]))
 
     assert mock_er_admin.post_event_type.await_count == 2
     assert mock_er_admin.post_choice.await_count > 2
@@ -997,7 +1006,7 @@ async def test_a_4xx_that_is_not_about_the_payload_stops_the_run(status, integra
 
     mock_er_admin.post_event_type.side_effect = _http_error(status, EVENT_TYPES_URL, "<html>nope</html>")
     with pytest.raises(httpx.HTTPStatusError):
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43", "29"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["20", "43", "29"]))
     mock_er_admin.post_event_type.assert_awaited_once()
 
 
@@ -1007,7 +1016,7 @@ async def test_a_422_is_a_rejected_payload_too(integration, mock_gundi, mock_er_
 
     mock_er_admin.post_event_type.side_effect = [_http_error(422, EVENT_TYPES_URL, "unprocessable"), {}]
     with pytest.raises(ErEventTypesRejectedError) as raised:
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["20", "43"]))
     assert mock_er_admin.post_event_type.await_count == 2
     assert raised.value.status_code == 422
 
@@ -1024,7 +1033,7 @@ async def test_a_preview_that_meets_a_refusal_reports_it_and_claims_no_writes(in
         return []
 
     mock_er_admin.get_choices.side_effect = get_choices
-    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43"], dry_run=True))
+    result = await action_create_er_event_types(integration, _worker_config(tags=["20", "43"], dry_run=True))
 
     assert [et["action"] for et in result["event_types"]] == ["created", "created"]
     assert list(result["event_types"][0]["choices_rejected"]) == ["f261_evidence_type"]
@@ -1044,7 +1053,7 @@ async def test_a_run_with_a_rejection_still_records_what_it_wrote(integration, m
 
     mock_er_admin.post_event_type.side_effect = [{}, _rejection(), {}]
     with pytest.raises(ErEventTypesRejectedError) as raised:
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43", "29"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["20", "43", "29"]))
 
     summary = next(c for c in activity_log.await_args_list if "event types from CMORE tags" in c.kwargs["title"])
     completed = summary.kwargs["data"]["event_types_completed"]
@@ -1063,7 +1072,7 @@ async def test_secrets_in_an_earthranger_error_body_are_masked(integration, mock
     body = '{"password": "hunter2", "schema": ["Invalid JSON Schema: bad field at ui.fields.f1"]}'
     mock_er_admin.post_event_type.side_effect = _http_error(400, EVENT_TYPES_URL + "?token=abc123secret", body)
     with caplog.at_level("ERROR"), pytest.raises(ErEventTypesRejectedError) as raised:
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["20"]))
 
     everything = str(raised.value) + caplog.text + json.dumps([c.kwargs for c in activity_log.await_args_list], default=str)
     assert "hunter2" not in everything and "abc123secret" not in everything
@@ -1084,7 +1093,7 @@ async def test_a_choice_list_refused_option_after_option_is_given_up_on(integrat
         _http_error(400, CHOICES_URL, '{"field": ["not allowed"]}')
     )
     with pytest.raises(ErEventTypesRejectedError):
-        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["43"]))
+        await action_create_er_event_types(integration, _worker_config(tags=["43"]))
 
     attempts = Counter(c.args[0]["field"] for c in mock_er_admin.post_choice.await_args_list)
     summary = next(c for c in activity_log.await_args_list if "event types from CMORE tags" in c.kwargs["title"])
@@ -1092,3 +1101,204 @@ async def test_a_choice_list_refused_option_after_option_is_given_up_on(integrat
     assert len(attempts) == 5 and max(attempts.values()) == 3
     longest = max(attempts, key=lambda f: refused[f]["not_attempted"])
     assert refused[longest]["refusals"] == 3 and refused[longest]["not_attempted"] > 0
+
+
+# ----- hand-off: a real run leaves the portal's request -----
+
+
+@pytest.fixture
+def mock_trigger(mocker):
+    return mocker.patch("app.actions.handlers.trigger_action", AsyncMock(return_value=None))
+
+
+@pytest.mark.asyncio
+async def test_a_real_run_from_the_portal_is_handed_to_the_queue(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state, mock_trigger):
+    """The portal's request is cut off after 60 s and a first run can take
+    minutes, so a real run answers at once and does its work in a request
+    of its own, delivered by the runner's commands topic."""
+    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20", "43"], share_group_label="Reserve"))
+
+    assert result["status"] == "started"
+    assert "activity log" in result["message"].lower()
+    mock_trigger.assert_awaited_once()
+    assert mock_trigger.await_args.kwargs["integration_id"] == str(integration.id)
+    assert mock_trigger.await_args.kwargs["action_id"] == "create_er_event_types"
+    queued = mock_trigger.await_args.kwargs["config"].dict()
+    run_id = queued.pop("run_id")
+    assert run_id and queued == {"tags": ["20", "43"], "share_group_label": "Reserve", "dry_run": False}
+    # The marker that a run is queued belongs to that run.
+    marker = mock_state.acquire_lease.await_args.kwargs
+    assert marker["source_id"] == "run-queued" and marker["owner"] == run_id
+    mock_cmore.get_tags.assert_not_awaited()
+    mock_er_admin.get_me.assert_not_awaited()
+    assert _write_calls(mock_er_admin) == 0
+    assert any("started" in c.kwargs["title"].lower() for c in activity_log.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_a_preview_runs_in_the_portals_request(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state, mock_trigger):
+    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"], dry_run=True))
+    mock_trigger.assert_not_awaited()
+    mock_state.acquire_lease.assert_not_awaited()
+    assert result["dry_run"] is True and result["event_types"][0]["action"] == "created"
+
+
+@pytest.mark.asyncio
+async def test_a_second_real_run_is_refused_while_one_is_queued(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state, mock_trigger):
+    mock_state.acquire_lease.return_value = False
+    result = await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    assert result["status"] == "already_running"
+    mock_trigger.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_cannot_be_queued_frees_the_integration_for_a_retry(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state, mock_trigger):
+    mock_trigger.side_effect = RuntimeError("pubsub is down")
+    with pytest.raises(RuntimeError):
+        await action_create_er_event_types(integration, CreateErEventTypesConfig(tags=["20"]))
+    taken, freed = mock_state.acquire_lease.await_args.kwargs, mock_state.release_lease.await_args.kwargs
+    assert (freed["source_id"], freed["owner"]) == (taken["source_id"], taken["owner"])
+
+
+def _leases(mock_state, method):
+    return {c.kwargs["source_id"]: c.kwargs["owner"] for c in getattr(mock_state, method).await_args_list}
+
+
+@pytest.mark.asyncio
+async def test_the_queued_run_works_under_a_lease_of_its_own_and_clears_up(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state, mock_trigger):
+    await action_create_er_event_types(integration, _worker_config(tags=["20"]))
+
+    mock_trigger.assert_not_awaited()
+    mock_er_admin.post_event_type.assert_awaited_once()
+    taken, freed = _leases(mock_state, "acquire_lease"), _leases(mock_state, "release_lease")
+    # Each attempt holds the work under its own name, not the run's: two
+    # deliveries of one message must shut each other out too.
+    assert list(taken) == ["run-in-progress"] and taken["run-in-progress"] != "run-1"
+    assert freed == {"run-in-progress": taken["run-in-progress"], "run-queued": "run-1"}
+
+
+@pytest.mark.asyncio
+async def test_a_queued_run_waits_its_turn_when_another_attempt_is_working(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state):
+    """A redelivery, a duplicate delivery or a run queued after the marker
+    expired finds the work in hand. It touches nothing and fails in the way
+    PubSub retries, so it runs once the other attempt is done."""
+    from app.actions.errors import ErEventTypesRunBusyError
+    from app.services.retry_policies import is_retryable_failure
+
+    mock_state.acquire_lease.return_value = False
+    with pytest.raises(ErEventTypesRunBusyError) as raised:
+        await action_create_er_event_types(integration, _worker_config(tags=["20"]))
+    assert is_retryable_failure(raised.value) is True
+    mock_cmore.get_tags.assert_not_awaited()
+    assert _write_calls(mock_er_admin) == 0
+    # Not ours to give up: neither the other attempt's lease nor the marker
+    # for a run that still has work to do.
+    mock_state.release_lease.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failure_pubsub_will_retry_keeps_the_run_marked_as_queued(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state):
+    """The message comes back, so the run is not over: letting a new one be
+    queued now would put the two side by side when it does."""
+    import httpx
+
+    request = httpx.Request("GET", "https://site.pamdas.org/api/v1.0/user/me")
+    mock_er_admin.get_me.side_effect = httpx.HTTPStatusError("boom", request=request, response=httpx.Response(503, request=request))
+    with pytest.raises(httpx.HTTPStatusError):
+        await action_create_er_event_types(integration, _worker_config(tags=["20"]))
+    assert list(_leases(mock_state, "release_lease")) == ["run-in-progress"]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_that_is_final_frees_the_integration(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state):
+    from app.actions.errors import ErEventTypesRejectedError
+
+    mock_er_admin.post_event_type.side_effect = _rejection()
+    with pytest.raises(ErEventTypesRejectedError):
+        await action_create_er_event_types(integration, _worker_config(tags=["20"]))
+    assert set(_leases(mock_state, "release_lease")) == {"run-in-progress", "run-queued"}
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_attempt_gives_up_its_lease_but_not_the_run(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state):
+    """The runner cancels a handler at its execution limit and PubSub then
+    redelivers the message."""
+    import asyncio
+
+    mock_cmore.get_tags.side_effect = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await action_create_er_event_types(integration, _worker_config(tags=["20"]))
+    assert list(_leases(mock_state, "release_lease")) == ["run-in-progress"]
+
+
+@pytest.mark.asyncio
+async def test_a_retried_run_and_a_new_request_never_work_side_by_side(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log, mock_state, mock_trigger):
+    """The review's scenario, against a store that behaves like the real
+    one: a queued run fails in a way PubSub retries, the operator asks
+    again, and the old message comes back."""
+    import httpx
+
+    held = {}
+
+    async def acquire(*, source_id, owner, **_):
+        return held.setdefault(source_id, owner) == owner
+
+    async def release(*, source_id, owner, **_):
+        if held.get(source_id) == owner:
+            del held[source_id]
+            return True
+        return False
+
+    mock_state.acquire_lease.side_effect = acquire
+    mock_state.release_lease.side_effect = release
+    portal = CreateErEventTypesConfig(tags=["20"])
+
+    assert (await action_create_er_event_types(integration, portal))["status"] == "started"
+    queued = mock_trigger.await_args.kwargs["config"]
+
+    request = httpx.Request("GET", "https://site.pamdas.org/api/v1.0/user/me")
+    mock_er_admin.get_me.side_effect = httpx.HTTPStatusError("boom", request=request, response=httpx.Response(503, request=request))
+    with pytest.raises(httpx.HTTPStatusError):
+        await action_create_er_event_types(integration, queued)
+
+    # Between the failure and the redelivery the operator tries again.
+    assert (await action_create_er_event_types(integration, portal))["status"] == "already_running"
+    mock_trigger.assert_awaited_once()
+
+    # The redelivery finishes the run and only then is the integration free.
+    mock_er_admin.get_me.side_effect = None
+    await action_create_er_event_types(integration, queued)
+    assert held == {}
+    assert (await action_create_er_event_types(integration, portal))["status"] == "started"
+
+
+def test_the_run_id_is_not_a_form_field_and_the_form_still_renders():
+    """The portal's form library orders every schema property by ui:order
+    before it looks at widgets, and throws on one the order leaves out."""
+    ui = CreateErEventTypesConfig.ui_schema()
+    assert ui["run_id"] == {"ui:widget": "hidden"}
+    assert CreateErEventTypesConfig(tags=["20"]).run_id is None
+    assert sorted(ui["ui:order"]) == sorted(CreateErEventTypesConfig.schema()["properties"])
+    assert ui["ui:order"][:3] == ["tags", "share_group_label", "dry_run"]
+
+
+@pytest.mark.asyncio
+async def test_choice_lists_are_read_side_by_side(integration, mock_gundi, mock_er_admin, mock_cmore, activity_log):
+    """One request at a time, the lookups alone took 10-25 s of a preview's
+    60 s. They are reads, so they can overlap; the writes stay in order."""
+    import asyncio
+
+    in_flight = peak = 0
+
+    async def slow_get_choices(field):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+        return []
+
+    mock_er_admin.get_choices.side_effect = slow_get_choices
+    await action_create_er_event_types(integration, _worker_config(tags=["43"], dry_run=True))
+    assert mock_er_admin.get_choices.await_count == 5
+    assert peak == 5

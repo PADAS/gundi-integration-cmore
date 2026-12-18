@@ -155,7 +155,7 @@ def test_create_er_event_types_config_fields_and_order():
     assert issubclass(CreateErEventTypesConfig, GenericActionConfiguration)
     assert issubclass(CreateErEventTypesConfig, ExecutableActionMixin)
     ui = CreateErEventTypesConfig.ui_schema()
-    assert ui["ui:order"] == ["tags", "share_group_label", "dry_run"]
+    assert ui["ui:order"] == ["tags", "share_group_label", "dry_run", "run_id"]
     assert ui["tags"]["items"]["gundi:reference"] == _reference("list_tag_names")
     assert "ui:widget" not in ui["tags"]["items"]
 
@@ -183,7 +183,8 @@ def test_portal_forms_show_no_developer_docstrings():
         "Creates one EarthRanger event type, with its choice lists, for each CMORE tag you "
         "select, on the EarthRanger site connected to this destination. Events reported with "
         "these types are sent to CMORE with no mapping to configure. Run it with Preview only "
-        "first to check permissions."
+        "first to check permissions. A real run carries on after this form answers: its "
+        "result appears in the activity log."
     )
     for leak in ("docs/", "superpowers", "action_deliver", "event_type_to_tag", "``"):
         assert leak not in description
